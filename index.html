@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+    <title>Pick the Lock</title>
+    <meta
+      name="claude:search"
+      content="Pick the Lock is a skill-based arcade timing game. A needle sweeps around a circular dial; press to hit yellow and blue targets as it crosses them, hold boost to sweep faster, and beat the clock as the targets shrink. Dark dial with glowing targets, a results screen with accuracy and streak stats, and adjustable game settings."
+    />
+    <link rel="stylesheet" href="/src/ui/style.css" />
+  </head>
+  <body>
+    <canvas id="stage"></canvas>
+
+    <div id="touch" hidden>
+      <button id="btn-boost" type="button">BOOST<small>hold</small></button>
+      <button id="btn-hit" type="button">HIT</button>
+    </div>
+
+    <button id="mute" type="button" aria-label="Toggle sound" title="Toggle sound">♪</button>
+    <pre id="debug" hidden></pre>
+
+    <section id="menu" class="panel">
+      <h1>Pick the Lock</h1>
+      <p class="lede">Stop the needle on a target. Every hit flips its direction.</p>
+      <ul class="rules">
+        <li><b class="y">Yellow</b> scores points</li>
+        <li><b class="b">Blue</b> scores points and adds time</li>
+        <li>A miss locks your input briefly</li>
+      </ul>
+      <div class="keys">
+        <span><kbd>Space</kbd> or click — hit</span>
+        <span><kbd>Shift</kbd> or right-click, held — boost</span>
+      </div>
+      <button id="start" class="primary" type="button">Start</button>
+      <p id="best-line" class="muted"></p>
+      <details id="settings">
+        <summary>Game settings</summary>
+        <form id="settings-form" autocomplete="off"></form>
+        <p id="settings-error" class="error" role="alert"></p>
+        <button id="reset" type="button" class="link">Reset to defaults</button>
+      </details>
+    </section>
+
+    <section id="results" class="panel" hidden>
+      <p class="eyebrow" id="results-flag">Time's up</p>
+      <div class="final"><span id="r-score">0</span><small>points</small></div>
+      <p id="r-best" class="muted"></p>
+      <dl id="r-stats"></dl>
+      <p id="r-note" class="muted"></p>
+      <button id="again" class="primary" type="button">Play again</button>
+      <button id="to-menu" type="button" class="link">Settings</button>
+    </section>
+
+    <script type="module" src="/src/ui/main.ts"></script>
+  </body>
+</html>

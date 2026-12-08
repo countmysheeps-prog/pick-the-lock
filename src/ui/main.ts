@@ -1,0 +1,392 @@
+/**
+ * Browser shell: input timestamps, the frame loop, menus and results.
+ * Game rules live in src/core; this file only feeds it timestamped inputs and draws.
+ */
+import { createConfig, DEFAULT_CONFIG, GAME_VERSION, type CoreConfig, type GameConfig } from '../core/config';
+import { GameCore, type GameEvent, type Summary } from '../core/game';
+import { hitWindowMs } from '../core/hitDetection';
+import type { RecordedInput, Recording } from '../core/replay';
+import { randomSeed, stream } from '../core/rng';
+import { Sfx } from './audio';
+import { Renderer } from './render';
+
+const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+const canvas = $<HTMLCanvasElement>('stage');
+const menu = $('menu');
+const results = $('results');
+const debugEl = $('debug');
+const touchEl = $('touch');
+
+const sfx = new Sfx();
+const renderer = new Renderer(canvas, stream(0, 'cosmetic'));
+
+// ---------- Persistence (optional: the game works without storage) ----------
+const store = {
+  get<T>(key: string): T | null {
+    try {
+      const raw = localStorage.getItem(key);
+      return raw ? (JSON.parse(raw) as T) : null;
+    } catch {
+      return null;
+    }
+  },
+  set(key: string, value: unknown): void {
+    try {
+      localStorage.setItem(key, JSON.stringify(value));
+    } catch {
+      /* storage unavailable */
+    }
+  },
+};
+const SETTINGS_KEY = 'ptl.settings.v1';
+const bestKey = (c: GameConfig) => `ptl.best.v1:${JSON.stringify(c.core)}`;
+
+// ---------- Settings form ----------
+interface Field {
+  key: keyof CoreConfig;
+  label: string;
+  scale: number; // stored value = shown value * scale
+  step: number;
+}
+const FIELDS: Field[] = [
+  { key: 'normalSpeed', label: 'Normal speed (°/s)', scale: 1, step: 10 },
+  { key: 'boostedSpeed', label: 'Boosted speed (°/s)', scale: 1, step: 10 },
+  { key: 'startTimeMs', label: 'Starting time (s)', scale: 1000, step: 1 },
+  { key: 'initialWidth', label: 'Initial target width (°)', scale: 1, step: 1 },
+  { key: 'minWidth', label: 'Minimum target width (°)', scale: 1, step: 1 },
+  { key: 'shrinkRate', label: 'Shrink rate (°/s)', scale: 1, step: 0.1 },
+  { key: 'missCooldownMs', label: 'Miss cooldown (ms)', scale: 1, step: 50 },
+  { key: 'yellowPoints', label: 'Yellow points', scale: 1, step: 1 },
+  { key: 'bluePoints', label: 'Blue points', scale: 1, step: 1 },
+  { key: 'blueTimeMs', label: 'Blue time bonus (s)', scale: 1000, step: 0.1 },
+];
+const form = $<HTMLFormElement>('settings-form');
+const errorEl = $('settings-error');
+
+function fillForm(core: CoreConfig): void {
+  form.innerHTML = '';
+  for (const f of FIELDS) {
+    const label = document.createElement('label');
+    label.textContent = f.label;
+    label.htmlFor = `f-${f.key}`;
+    const input = document.createElement('input');
+    input.type = 'number';
+    input.id = `f-${f.key}`;
+    input.step = String(f.step);
+    input.min = '0';
+    input.value = String(core[f.key] / f.scale);
+    form.append(label, input);
+  }
+}
+function readConfig(): GameConfig | null {
+  const core: Partial<CoreConfig> = {};
+  for (const f of FIELDS) core[f.key] = Number($<HTMLInputElement>(`f-${f.key}`).value) * f.scale;
+  try {
+    const config = createConfig({ core });
+    errorEl.textContent = '';
+    store.set(SETTINGS_KEY, core);
+    return config;
+  } catch (err) {
+    errorEl.textContent = (err as Error).message.replace('Invalid configuration: ', '').split('; ').join('. ') + '.';
+    $<HTMLDetailsElement>('settings').open = true;
+    return null;
+  }
+}
+fillForm({ ...DEFAULT_CONFIG.core, ...(store.get<Partial<CoreConfig>>(SETTINGS_KEY) ?? {}) });
+form.addEventListener('submit', (e) => e.preventDefault());
+form.addEventListener('input', updateBestLine);
+$('reset').addEventListener('click', () => {
+  fillForm(DEFAULT_CONFIG.core);
+  errorEl.textContent = '';
+  updateBestLine();
+});
+
+function updateBestLine(): void {
+  let text = '';
+  try {
+    const core: Partial<CoreConfig> = {};
+    for (const f of FIELDS) core[f.key] = Number($<HTMLInputElement>(`f-${f.key}`).value) * f.scale;
+    const best = store.get<number>(bestKey(createConfig({ core })));
+    if (best !== null) text = `Personal best with these settings: ${best}`;
+  } catch {
+    /* invalid settings: no best to show */
+  }
+  $('best-line').textContent = text;
+}
+updateBestLine();
+
+// ---------- Round state ----------
+type Phase = 'menu' | 'countdown' | 'playing' | 'results';
+let phase: Phase = 'menu';
+let game: GameCore | null = null;
+let recording: Recording | null = null;
+let origin = 0; // performance.now() value at gameplay t = 0
+let countdownStart = 0;
+let lastCountdownStep = -1;
+let hiddenAt: number | null = null;
+let resultsShownAt = 0;
+let debugOn = false;
+const boostSources = new Set<string>();
+const COUNTDOWN_STEP_MS = 550;
+const MILESTONES = new Set([5, 10, 20, 30, 50, 75, 100]);
+
+function startRound(): void {
+  const config = readConfig();
+  if (!config) return;
+  sfx.unlock();
+  const seed = randomSeed();
+  game = new GameCore(config, seed);
+  recording = { config, seed, inputs: [] };
+  renderer.reset(stream(seed, 'cosmetic'));
+  renderer.handle(game.log, performance.now());
+  boostSources.clear();
+  phase = 'countdown';
+  countdownStart = performance.now();
+  lastCountdownStep = -1;
+  origin = countdownStart + COUNTDOWN_STEP_MS * 3;
+  menu.hidden = true;
+  results.hidden = true;
+  (document.activeElement as HTMLElement | null)?.blur();
+}
+
+/** Convert an event timestamp to gameplay time, applying the latency calibration. */
+function gameTime(stamp: number): number {
+  const now = performance.now();
+  const s = Math.abs(stamp - now) < 1000 ? stamp : now; // guard against odd event clocks
+  return s - origin - (game?.config.input.latencyOffsetMs ?? 0);
+}
+
+function send(input: RecordedInput): void {
+  if (!game || phase !== 'playing' || input.t < 0) return;
+  recording!.inputs.push(input);
+  const events =
+    input.type === 'press' ? game.press(input.t) : game.setBoost(input.type === 'boostOn', input.t);
+  react(events);
+}
+
+function react(events: GameEvent[]): void {
+  if (!events.length) return;
+  renderer.handle(events, performance.now());
+  for (const e of events) {
+    if (e.kind === 'hit') {
+      sfx.hit(e.combo, e.grade === 'perfect', e.target.type === 'blue');
+      if (MILESTONES.has(e.combo)) sfx.milestone();
+    } else if (e.kind === 'miss') {
+      sfx.miss();
+    } else if (e.kind === 'gameover') {
+      sfx.gameOver();
+      showResults(game!.summary());
+    }
+  }
+}
+
+function primary(stamp: number): void {
+  if (phase === 'playing') send({ t: gameTime(stamp), type: 'press' });
+}
+function boost(source: string, on: boolean, stamp: number): void {
+  const was = boostSources.size > 0;
+  if (on) boostSources.add(source);
+  else boostSources.delete(source);
+  const is = boostSources.size > 0;
+  if (was !== is && phase === 'playing') send({ t: gameTime(stamp), type: is ? 'boostOn' : 'boostOff' });
+}
+
+// ---------- Results ----------
+function showResults(s: Summary): void {
+  phase = 'results';
+  resultsShownAt = performance.now();
+  const key = bestKey(game!.config);
+  const previous = store.get<number>(key);
+  const isBest = s.score > 0 && (previous === null || s.score > previous);
+  if (isBest) store.set(key, s.score);
+
+  const flag = $('results-flag');
+  flag.textContent = isBest && previous !== null ? 'New personal best' : "Time's up";
+  flag.classList.toggle('new-best', isBest && previous !== null);
+  $('r-score').textContent = String(s.score);
+  $('r-best').textContent =
+    previous === null ? '' : isBest ? `Previous best: ${previous}` : `Personal best: ${previous}`;
+
+  const attempts = s.hits + s.misses;
+  const rows: [string, string][] = [
+    ['Hits', String(s.hits)],
+    ['Accuracy', attempts ? `${Math.round(s.accuracy * 100)}%` : '—'],
+    ['Yellow', String(s.yellowHits)],
+    ['Blue', String(s.blueHits)],
+    ['Longest streak', String(s.longestStreak)],
+    ['Perfect hits', game!.config.precision.enabled ? String(s.perfect) : '—'],
+    ['Time survived', `${(s.durationMs / 1000).toFixed(1)}s`],
+    ['Time gained', `+${(s.timeGainedMs / 1000).toFixed(1)}s`],
+    ['Avg timing error', s.hits ? `${Math.round(s.meanAbsTimingErrorMs)} ms` : '—'],
+    ['Points / second', s.pointsPerSecond.toFixed(1)],
+  ];
+  const dl = $('r-stats');
+  dl.innerHTML = '';
+  for (const [k, v] of rows) {
+    const div = document.createElement('div');
+    const dt = document.createElement('dt');
+    const dd = document.createElement('dd');
+    dt.textContent = k;
+    dd.textContent = v;
+    div.append(dt, dd);
+    dl.append(div);
+  }
+  const bias = s.meanSignedTimingErrorMs;
+  $('r-note').textContent =
+    s.hits >= 8 && Math.abs(bias) >= 8
+      ? `You tend to press about ${Math.round(Math.abs(bias))} ms ${bias < 0 ? 'early' : 'late'}.`
+      : '';
+  results.hidden = false;
+}
+
+$('start').addEventListener('click', startRound);
+$('again').addEventListener('click', startRound);
+$('to-menu').addEventListener('click', () => {
+  phase = 'menu';
+  results.hidden = true;
+  menu.hidden = false;
+  $<HTMLDetailsElement>('settings').open = true;
+  updateBestLine();
+});
+
+// ---------- Input ----------
+const HIT_KEYS = new Set(['Space', 'Enter', 'KeyJ']);
+const BOOST_KEYS = new Set(['ShiftLeft', 'ShiftRight', 'KeyK']);
+const typing = (e: Event) => e.target instanceof HTMLInputElement;
+
+window.addEventListener('keydown', (e) => {
+  if (e.code === 'Backquote') {
+    debugOn = !debugOn;
+    debugEl.hidden = !debugOn;
+    return;
+  }
+  if (typing(e)) return;
+  if (HIT_KEYS.has(e.code)) {
+    e.preventDefault();
+    if (e.repeat) return;
+    if (phase === 'playing') primary(e.timeStamp);
+    else if (phase === 'results' && performance.now() - resultsShownAt > 700) startRound();
+    else if (phase === 'menu') startRound();
+  } else if (BOOST_KEYS.has(e.code)) {
+    e.preventDefault();
+    if (!e.repeat) boost(e.code, true, e.timeStamp);
+  }
+});
+window.addEventListener('keyup', (e) => {
+  if (BOOST_KEYS.has(e.code)) boost(e.code, false, e.timeStamp);
+});
+canvas.addEventListener('pointerdown', (e) => {
+  if (e.pointerType === 'mouse' && e.button === 2) boost('mouse', true, e.timeStamp);
+  else if (e.button === 0) primary(e.timeStamp);
+});
+window.addEventListener('pointerup', (e) => {
+  if (e.pointerType === 'mouse' && e.button === 2) boost('mouse', false, e.timeStamp);
+});
+window.addEventListener('contextmenu', (e) => {
+  if (phase === 'playing' || phase === 'countdown') e.preventDefault();
+});
+
+const isTouch = matchMedia('(pointer: coarse)').matches;
+touchEl.hidden = !isTouch;
+const btnHit = $('btn-hit');
+const btnBoost = $('btn-boost');
+btnHit.addEventListener('pointerdown', (e) => {
+  e.preventDefault();
+  btnHit.classList.add('down');
+  primary(e.timeStamp);
+});
+btnBoost.addEventListener('pointerdown', (e) => {
+  e.preventDefault();
+  btnBoost.setPointerCapture(e.pointerId);
+  btnBoost.classList.add('down');
+  boost('touch', true, e.timeStamp);
+});
+for (const type of ['pointerup', 'pointercancel'] as const) {
+  btnHit.addEventListener(type, () => btnHit.classList.remove('down'));
+  btnBoost.addEventListener(type, (e) => {
+    btnBoost.classList.remove('down');
+    boost('touch', false, e.timeStamp);
+  });
+}
+
+const releaseAll = () => {
+  for (const s of [...boostSources]) boost(s, false, performance.now());
+};
+window.addEventListener('blur', releaseAll);
+// Pause the gameplay clock while the tab is hidden.
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    releaseAll();
+    hiddenAt = performance.now();
+  } else if (hiddenAt !== null) {
+    const away = performance.now() - hiddenAt;
+    origin += away;
+    countdownStart += away;
+    hiddenAt = null;
+  }
+});
+
+const muteBtn = $('mute');
+muteBtn.addEventListener('click', () => {
+  sfx.muted = !sfx.muted;
+  muteBtn.classList.toggle('off', sfx.muted);
+  muteBtn.blur();
+});
+
+// ---------- Frame loop ----------
+function frame(now: number): void {
+  let countdown: string | null = null;
+  if (phase === 'countdown') {
+    const step = Math.floor((now - countdownStart) / COUNTDOWN_STEP_MS);
+    if (step >= 3) {
+      phase = 'playing';
+      sfx.tick(true);
+      // Boost held through the countdown takes effect from the first instant.
+      if (boostSources.size > 0) send({ t: 0, type: 'boostOn' });
+    } else {
+      countdown = String(3 - step);
+      if (step !== lastCountdownStep) sfx.tick(false);
+      lastCountdownStep = step;
+    }
+  }
+  const t = phase === 'countdown' || !game ? 0 : Math.max(0, now - origin);
+  if (phase === 'playing' && game) react(game.advanceTo(t));
+
+  renderer.draw({ game, t, countdown, bottomInset: isTouch ? 116 : 0, showHud: phase === 'playing' || phase === 'countdown' }, now);
+  if (debugOn) drawDebug(t);
+  requestAnimationFrame(frame);
+}
+
+function drawDebug(t: number): void {
+  if (!game) {
+    debugEl.textContent = `v${GAME_VERSION} — start a round`;
+    return;
+  }
+  const c = game.config.core;
+  const width = game.widthAt(t);
+  const last = [...game.log].reverse().find((e) => e.kind === 'hit' || e.kind === 'miss');
+  const lastErr =
+    last && last.kind === 'hit'
+      ? `${last.timingErrorMs.toFixed(1)} ms (${last.grade})`
+      : last && last.kind === 'miss' && last.angularError !== null
+        ? `miss by ${last.angularError.toFixed(1)}°`
+        : '—';
+  debugEl.textContent = [
+    `v${GAME_VERSION}  config ${game.config.version}  seed ${game.seed}`,
+    `angle      ${game.angleAt(t).toFixed(1)}°`,
+    `velocity   ${game.direction * game.speed}°/s ${game.boosted ? '(boost)' : ''}`,
+    `width      ${width.toFixed(2)}°`,
+    `window     ${hitWindowMs(width, c.normalSpeed).toFixed(1)} ms normal / ${hitWindowMs(width, c.boostedSpeed).toFixed(1)} ms boosted`,
+    `remaining  ${(game.remainingAt(t) / 1000).toFixed(2)} s`,
+    `cooldown   ${game.cooldownRemainingAt(t).toFixed(0)} ms`,
+    `last input ${lastErr}`,
+    `inputs     ${recording?.inputs.length ?? 0} recorded`,
+  ].join('\n');
+}
+
+requestAnimationFrame(frame);
+
+// Development hook for automated browser checks; stripped from production builds.
+if (import.meta.env.DEV) {
+  (window as unknown as Record<string, unknown>).__ptl = { game: () => game, origin: () => origin, phase: () => phase };
+}
