@@ -6,7 +6,7 @@
     <title>Pick the Lock V2</title>
     <meta
       name="claude:search"
-      content="Pick the Lock V2 is a skill-based arcade timing game. A needle sweeps around a circular dial while yellow and blue targets appear, shrink and vanish on their own; press to hit them as the needle crosses, hold boost to sweep faster, and beat the clock. Dark dial with glowing targets, a results screen with accuracy and streak stats, and adjustable game settings."
+      content="Pick the Lock V2 is a skill-based arcade timing game. A needle sweeps around a circular dial while yellow and blue targets appear, shrink and vanish on their own; press to hit them as the needle crosses, hold boost to sweep faster, and beat the clock. Dark dial with glowing targets, a results screen with accuracy and streak stats, and a choice of rule sets and adjustable game settings."
     />
     <link rel="stylesheet" href="/src/ui/style.css" />
   </head>
@@ -34,13 +34,15 @@
         <span><kbd>Space</kbd> or click — hit</span>
         <span><kbd>Shift</kbd> or right-click, held — boost</span>
       </div>
+      <div id="presets" class="presets" role="radiogroup" aria-label="Rule set"></div>
+      <p id="preset-note" class="muted preset-note"></p>
       <button id="start" class="primary" type="button">Start</button>
       <p id="best-line" class="muted"></p>
       <details id="settings">
         <summary>Game settings</summary>
         <form id="settings-form" autocomplete="off"></form>
         <p id="settings-error" class="error" role="alert"></p>
-        <button id="reset" type="button" class="link">Reset to defaults</button>
+        <button id="reset" type="button" class="link">Reset to this rule set's values</button>
       </details>
     </section>
 

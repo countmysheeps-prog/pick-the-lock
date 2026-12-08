@@ -113,11 +113,44 @@ button {
   filter: brightness(1.08);
 }
 .primary:focus-visible,
+.presets button:focus-visible,
 .link:focus-visible,
 summary:focus-visible,
 input:focus-visible {
   outline: 2px solid var(--blue);
   outline-offset: 2px;
+}
+.presets {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  gap: 4px;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #0c1119;
+}
+.presets button {
+  padding: 9px 6px;
+  border: 0;
+  border-radius: 9px;
+  background: none;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 600;
+}
+.presets button:hover {
+  color: var(--text);
+}
+.presets button[aria-checked='true'] {
+  background: #1d2636;
+  color: var(--text);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+#preset-note {
+  margin: 8px 0 16px;
+  min-height: 2.6em;
+  line-height: 1.3;
 }
 .link {
   margin-top: 10px;

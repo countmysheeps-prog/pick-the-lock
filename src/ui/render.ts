@@ -133,7 +133,8 @@ export class Renderer {
         }
         this.ghosts.push({ center: e.target.center, width: e.width, color, born: now, expired: false });
         const [px, py] = this.point(e.target.center, this.R + this.thick + 26);
-        const label = e.grade === 'good' ? `+${e.points}` : `+${e.points} ${e.grade.toUpperCase()}`;
+        const pts = e.points.toLocaleString('en-US');
+        const label = e.grade === 'good' ? `+${pts}` : `+${pts} ${e.grade.toUpperCase()}`;
         this.popups.push({ text: label, x: px, y: py, born: now, color: e.grade === 'perfect' ? '#ffffff' : color, size: e.grade === 'perfect' ? 20 : 16 });
         if (e.timeAwardedMs > 0) {
           this.popups.push({ text: `+${(e.timeAwardedMs / 1000).toFixed(1)}s`, x: this.cx, y: this.cy - this.R * 0.3, born: now, color: COL.blue, size: 20 });
@@ -328,7 +329,7 @@ export class Renderer {
       ctx.fillText('SCORE', this.cx, 22);
       ctx.fillStyle = COL.text;
       ctx.font = `800 ${34 + pulse * 4}px ${FONT}`;
-      ctx.fillText(String(game.score), this.cx, 50);
+      ctx.fillText(game.score.toLocaleString('en-US'), this.cx, 50);
       if (game.combo >= 2) {
         const bump = Math.max(0, 1 - (now - this.comboBumpAt) / 160);
         ctx.fillStyle = game.combo >= 20 ? '#ffffff' : game.combo >= 10 ? COL.yellow : COL.muted;

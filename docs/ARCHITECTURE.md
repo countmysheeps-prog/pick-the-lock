@@ -40,7 +40,7 @@ TypeScript, Canvas 2D, Vite (single-file build), Vitest. No game engine: one dia
 
 | Spec module | Location |
 | --- | --- |
-| GameConfiguration | `src/core/config.ts` |
+| GameConfiguration | `src/core/config.ts`; named rule sets in `src/core/presets.ts` |
 | GameCore, GameClock, SpawnScheduler, ScoringEngine, TimeEconomyManager | `src/core/game.ts` (each is a few lines; they share one event loop and stay together until they outgrow it) |
 | NeedleController | `src/core/needle.ts` |
 | TargetLifecycleManager | `src/core/targets.ts` + lifecycle handling in `game.ts` |
@@ -176,6 +176,8 @@ Readings:
 
 **Confirmed and implemented:** two fixed speeds; yellow and blue targets; reversal on every hit; per-target shrinking and expiry; spawning independent of hits; miss cooldown with no queueing; countdown with blue extensions; immutable per-round configuration; timestamp-based hit evaluation; seeded, separated random streams; deterministic replay; expiry is not a miss.
 
+The reference footage (section 12) now answers what the original does for spawn frequency, population, colour share and density. Those measurements are available as a rule set; the V2 defaults below are unchanged.
+
 **Proposals made here, to confirm:**
 
 1. Phase table values (section 8) and all numbers in section 11.
@@ -199,8 +201,58 @@ Readings:
 
 A fresh target gives a 222 ms window at normal speed and 111 ms boosted; a target with 2 s of life left gives 67 ms and 33 ms.
 
-## 12. Testing
+## 12. Rule sets and the reference footage
 
-`npm test` runs 47 tests: needle motion, independent lifecycles, expiry, scheduler behaviour and deferral, hit boundaries, cooldown, simultaneous-event ordering, time economy and limits, frozen configuration, occupancy maths, reachability maths checked against the real shrinking edges, stream independence, replay and frame-rate determinism, a 200-session generation audit, and six extreme-configuration stress runs.
+A rule set (preset) is a named set of configuration overrides, chosen on the menu. The engine is the same for all of them, and the core values can still be edited on top. Defined in `src/core/presets.ts`.
+
+| Rule set | What it is |
+| --- | --- |
+| V2 default | The values in sections 8 and 11. |
+| Reference footage | Every value measured from one complete recorded run of the game this project is modelled on. |
+
+**How the footage was measured.** The clip is 30 fps and 3,459 frames long: a 108 s run, 220 targets, 148 hits. The dial was unwrapped into a time-by-angle map. The needle was fitted as a constant-speed zigzag, and each target's edges were measured at half brightness on every frame. Every hit was cross-checked two ways: the score rose by exactly 1,000 per hit (148 hits, 148,000 points) and the timer jumped by 1.5 s on each of the 52 blue hits.
+
+| Value | Measured in the footage | V2 default |
+| --- | --- | --- |
+| Needle speed | 127.5°/s, constant (2.8 s per lap) | 180°/s |
+| Boosted speed | Not seen; boost was never used. The preset uses 255°/s (V2's 2× ratio). | 360°/s |
+| Target width at spawn | 22.7°, both colours | 40° |
+| Shrink rate | 5.95°/s, the same all run; gone after 3.8 s | 6°/s (6.7 s) |
+| Starting time | 30 s | 30 s |
+| Blue time bonus | +1.5 s | +1.5 s |
+| Blue share | 31% of spawns, no visible pattern | 1 in 5 by shuffle bag |
+| Points | 1,000 per hit, any colour, no bonuses | 10 |
+| Most targets at once | 6 | 2 to 5 by phase |
+| Spawn rhythm | The gap between spawns starts near 1.5 s and closes by about 32 ms per second of play, reaching zero at about 46 s. From then on the dial is kept full: a hit is replaced within 1–2 frames. | A random interval per phase (section 8) |
+| Placement | Uniform around the dial. Never overlaps a live target, but may sit flush against one, land where one was just hit, or appear beside the needle. | Director rules (section 7) |
+| Miss | The needle crawls for about 0.7 s and loses 0.60 s of travel; the timer keeps running; no points lost. | 600 ms input lock |
+
+How the player hit, for calibration: the median target was 14° wide when hit (a 110 ms window); half of all hits came within 39 ms of the needle entering; 14% landed within 1° (8 ms) of an edge; the hit area matches the visible edge to about 1°.
+
+**How the preset expresses this.** The spawn ramp is a table of 2-second phases, each with a fixed interval taken from the measured line, a ceiling of six and no refill floor; a final "Full dial" phase sets the floor to six so a freed slot is refilled after 30 ms. All seven placement weights, the separation margin, both needle clearances and the arrival-window rule are zero, which reduces the director to uniform placement. Pattern interval scales are 1 so they cannot stretch the rhythm. Blue is 3 in a bag of 10. The only engine change needed was to allow a refill floor of zero.
+
+**Where the preset differs from the footage:**
+
+1. A miss is V2's input lock (700 ms). The needle does not crawl; that would be a new rule.
+2. Boosted speed is a guess.
+3. A target cannot appear directly under the needle. About 5% of footage spawns did.
+4. Blue comes from a shuffle bag, so the share is exact and long runs are rarer than in the footage, which had six blues in a row once.
+5. After an expiry on a full dial the replacement arrives in 30 ms; the footage shows about 0.3 s.
+6. The ramp moves in 2-second steps, at most 32 ms off the measured line.
+
+**Bot numbers for the reference rule set** (`npm run sim -- reference`, 60 sessions per bot, rounds capped at 600 s):
+
+| Bot | Score | Round length | Accuracy | Hits/s | Time recovery | Avg targets | Expired |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Sloppy | 21,317 | 39.5 s | 55% | 0.53 | 0.23 | 3.24 | 49% |
+| Average | 48,550 | 51.5 s | 78% | 0.92 | 0.40 | 3.41 | 37% |
+| Sharp | 279,983 | 154.5 s | 95% | 1.74 | 0.76 | 4.69 | 31% |
+| Near-perfect, always boosting | 1,624,500 | 600 s (cap) | 99% | 2.71 | 0.95 | 5.60 | 24% |
+
+The footage player sits next to the sharp bot: 97% accuracy, 1.4 hits/s, time recovery 0.72, 31% of targets expired, 148,000 points in 108 s. The same timing noise that gives the average bot 94% accuracy on V2 defaults gives 78% here, which is the size of the difference in tightness. A near-perfect bot never runs out of time with these values, so the round-length limit matters for this rule set.
+
+## 13. Testing
+
+`npm test` runs 56 tests. `tests/presets.test.ts` covers the rule sets: validity, the measured values, the spawn ramp, the empty-dial and full-dial behaviour, the ceiling of six, no overlaps and the blue share. `tests/core.test.ts` covers: needle motion, independent lifecycles, expiry, scheduler behaviour and deferral, hit boundaries, cooldown, simultaneous-event ordering, time economy and limits, frozen configuration, occupancy maths, reachability maths checked against the real shrinking edges, stream independence, replay and frame-rate determinism, a 200-session generation audit, and seven stress runs (six extreme configurations and the reference rule set).
 
 Not covered by `npm test`: the browser input path and rendering (checked with a scripted browser round during development) and audio.

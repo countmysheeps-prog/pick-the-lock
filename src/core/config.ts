@@ -5,8 +5,8 @@
  * Every number here is provisional until tested by simulation and human play.
  */
 
-export const CONFIG_VERSION = '2.0.0';
-export const GAME_VERSION = '0.2.0';
+export const CONFIG_VERSION = '2.1.0';
+export const GAME_VERSION = '0.2.1';
 export const GENERATOR_VERSION = 'director-2.0';
 
 export interface CoreConfig {
@@ -76,7 +76,7 @@ export interface GenerationConfig {
 export interface PhaseConfig {
   name: string;
   fromMs: number; // elapsed gameplay time at which the phase begins
-  minTargets: number; // below this the scheduler refills promptly
+  minTargets: number; // below this the scheduler refills promptly; 0 = an empty dial waits for the spawn timer
   maxTargets: number; // hard population ceiling
   maxCoverage: number; // hard ceiling on the fraction of the dial covered by targets
   spawnIntervalMs: [number, number];
@@ -208,7 +208,7 @@ export function validateConfig(c: GameConfig): string[] {
   if (!c.phases.length || c.phases[0].fromMs !== 0) e.push('The first phase must start at 0');
   c.phases.forEach((ph, i) => {
     if (i > 0 && ph.fromMs <= c.phases[i - 1].fromMs) e.push('Phases must start in increasing order');
-    if (ph.minTargets < 1 || ph.maxTargets < ph.minTargets || ph.maxTargets > 12) e.push(`Phase ${ph.name}: invalid population limits`);
+    if (ph.minTargets < 0 || ph.maxTargets < 1 || ph.maxTargets < ph.minTargets || ph.maxTargets > 12) e.push(`Phase ${ph.name}: invalid population limits`);
     if (!(ph.maxCoverage > 0 && ph.maxCoverage <= 0.9)) e.push(`Phase ${ph.name}: coverage ceiling must be between 0 and 0.9`);
     if (ph.spawnIntervalMs[0] <= 0 || ph.spawnIntervalMs[1] < ph.spawnIntervalMs[0]) e.push(`Phase ${ph.name}: invalid spawn interval`);
     const names = Object.keys(ph.patterns) as PatternName[];

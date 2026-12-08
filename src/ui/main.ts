@@ -2,10 +2,11 @@
  * Browser shell: input timestamps, the frame loop, menus and results.
  * Game rules live in src/core; this file only feeds it timestamped inputs and draws.
  */
-import { createConfig, DEFAULT_CONFIG, GAME_VERSION, type CoreConfig, type GameConfig } from '../core/config';
+import { GAME_VERSION, type CoreConfig, type GameConfig } from '../core/config';
 import { GameCore, type GameEvent, type Summary } from '../core/game';
 import { arrival } from '../core/lookahead';
 import { coveredDegrees } from '../core/occupancy';
+import { DEFAULT_PRESET, presetById, presetConfig, presetCore, PRESETS, type PresetId } from '../core/presets';
 import type { RecordedInput, Recording } from '../core/replay';
 import { randomSeed, stream } from '../core/rng';
 import { Sfx } from './audio';
@@ -40,7 +41,12 @@ const store = {
   },
 };
 const SETTINGS_KEY = 'ptl.settings.v2';
-const bestKey = (c: GameConfig) => `ptl.best.v2:${JSON.stringify(c.core)}`;
+const PRESET_KEY = 'ptl.preset.v2';
+let presetId: PresetId = presetById(store.get<string>(PRESET_KEY)).id;
+// Personal bests are kept per rule set and per core settings.
+const bestKey = (c: GameConfig) =>
+  `ptl.best.v2:${presetId === DEFAULT_PRESET ? '' : `${presetId}:`}${JSON.stringify(c.core)}`;
+const num = (n: number) => n.toLocaleString('en-US');
 
 // ---------- Settings form ----------
 interface Field {
@@ -50,12 +56,12 @@ interface Field {
   step: number;
 }
 const FIELDS: Field[] = [
-  { key: 'normalSpeed', label: 'Normal speed (°/s)', scale: 1, step: 10 },
-  { key: 'boostedSpeed', label: 'Boosted speed (°/s)', scale: 1, step: 10 },
+  { key: 'normalSpeed', label: 'Normal speed (°/s)', scale: 1, step: 0.5 },
+  { key: 'boostedSpeed', label: 'Boosted speed (°/s)', scale: 1, step: 0.5 },
   { key: 'startTimeMs', label: 'Starting time (s)', scale: 1000, step: 1 },
-  { key: 'yellowWidth', label: 'Yellow target width (°)', scale: 1, step: 1 },
-  { key: 'blueWidth', label: 'Blue target width (°)', scale: 1, step: 1 },
-  { key: 'shrinkRate', label: 'Target shrink rate (°/s)', scale: 1, step: 0.5 },
+  { key: 'yellowWidth', label: 'Yellow target width (°)', scale: 1, step: 0.1 },
+  { key: 'blueWidth', label: 'Blue target width (°)', scale: 1, step: 0.1 },
+  { key: 'shrinkRate', label: 'Target shrink rate (°/s)', scale: 1, step: 0.05 },
   { key: 'missCooldownMs', label: 'Miss cooldown (ms)', scale: 1, step: 50 },
   { key: 'yellowPoints', label: 'Yellow points', scale: 1, step: 1 },
   { key: 'bluePoints', label: 'Blue points', scale: 1, step: 1 },
@@ -80,11 +86,15 @@ function fillForm(core: CoreConfig): void {
     form.append(label, input);
   }
 }
-function readConfig(): GameConfig | null {
+function formCore(): Partial<CoreConfig> {
   const core: Partial<CoreConfig> = {};
   for (const f of FIELDS) core[f.key] = Number($<HTMLInputElement>(`f-${f.key}`).value) * f.scale;
+  return core;
+}
+function readConfig(): GameConfig | null {
+  const core = formCore();
   try {
-    const config = createConfig({ core });
+    const config = presetConfig(presetId, core);
     errorEl.textContent = '';
     store.set(SETTINGS_KEY, core);
     return config;
@@ -94,11 +104,11 @@ function readConfig(): GameConfig | null {
     return null;
   }
 }
-fillForm({ ...DEFAULT_CONFIG.core, ...(store.get<Partial<CoreConfig>>(SETTINGS_KEY) ?? {}) });
+fillForm({ ...presetCore(presetId), ...(store.get<Partial<CoreConfig>>(SETTINGS_KEY) ?? {}) });
 form.addEventListener('submit', (e) => e.preventDefault());
 form.addEventListener('input', updateBestLine);
 $('reset').addEventListener('click', () => {
-  fillForm(DEFAULT_CONFIG.core);
+  fillForm(presetCore(presetId));
   errorEl.textContent = '';
   updateBestLine();
 });
@@ -106,15 +116,53 @@ $('reset').addEventListener('click', () => {
 function updateBestLine(): void {
   let text = '';
   try {
-    const core: Partial<CoreConfig> = {};
-    for (const f of FIELDS) core[f.key] = Number($<HTMLInputElement>(`f-${f.key}`).value) * f.scale;
-    const best = store.get<number>(bestKey(createConfig({ core })));
-    if (best !== null) text = `Personal best with these settings: ${best}`;
+    const best = store.get<number>(bestKey(presetConfig(presetId, formCore())));
+    if (best !== null) text = `Personal best with these settings: ${num(best)}`;
   } catch {
     /* invalid settings: no best to show */
   }
   $('best-line').textContent = text;
 }
+
+// ---------- Rule sets (presets) ----------
+const presetsEl = $('presets');
+function showPreset(): void {
+  for (const b of Array.from(presetsEl.querySelectorAll('button'))) {
+    b.setAttribute('aria-checked', String(b.dataset.preset === presetId));
+    b.tabIndex = b.dataset.preset === presetId ? 0 : -1;
+  }
+  $('preset-note').textContent = presetById(presetId).summary;
+}
+/** Switching rule set loads that preset's values, replacing any edits. */
+function choosePreset(id: PresetId): void {
+  if (id === presetId) return;
+  presetId = id;
+  store.set(PRESET_KEY, id);
+  const core = presetCore(id);
+  fillForm(core);
+  store.set(SETTINGS_KEY, core);
+  errorEl.textContent = '';
+  showPreset();
+  updateBestLine();
+}
+for (const p of PRESETS) {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.setAttribute('role', 'radio');
+  b.dataset.preset = p.id;
+  b.textContent = p.label;
+  b.addEventListener('click', () => choosePreset(p.id));
+  presetsEl.append(b);
+}
+presetsEl.addEventListener('keydown', (e) => {
+  const step = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1 : 0;
+  if (!step) return;
+  e.preventDefault();
+  const i = PRESETS.findIndex((p) => p.id === presetId);
+  choosePreset(PRESETS[(i + step + PRESETS.length) % PRESETS.length].id);
+  presetsEl.querySelector<HTMLButtonElement>('[aria-checked="true"]')?.focus();
+});
+showPreset();
 updateBestLine();
 
 // ---------- Round state ----------
@@ -207,9 +255,9 @@ function showResults(s: Summary): void {
   const flag = $('results-flag');
   flag.textContent = isBest && previous !== null ? 'New personal best' : "Time's up";
   flag.classList.toggle('new-best', isBest && previous !== null);
-  $('r-score').textContent = String(s.score);
+  $('r-score').textContent = num(s.score);
   $('r-best').textContent =
-    previous === null ? '' : isBest ? `Previous best: ${previous}` : `Personal best: ${previous}`;
+    previous === null ? '' : isBest ? `Previous best: ${num(previous)}` : `Personal best: ${num(previous)}`;
 
   const attempts = s.hits + s.misses;
   const pct = (hits: number, misses: number) => (hits + misses ? `${Math.round((hits / (hits + misses)) * 100)}%` : '—');

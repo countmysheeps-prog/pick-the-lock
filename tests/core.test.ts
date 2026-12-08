@@ -5,6 +5,7 @@ import { IntelligentDirector } from '../src/core/director';
 import { GameCore, type GameEvent } from '../src/core/game';
 import { arrival } from '../src/core/lookahead';
 import { coveredDegrees, freeSegments, pointAt, totalLength, union } from '../src/core/occupancy';
+import { presetConfig } from '../src/core/presets';
 import { replay } from '../src/core/replay';
 import { stream } from '../src/core/rng';
 import { lifetimeMs, widthAt } from '../src/core/targets';
@@ -525,6 +526,7 @@ describe('stress', () => {
     }),
     'frequent cooldowns': createConfig({ core: { missCooldownMs: 1500 } }),
     'long expert session': createConfig({ core: { startTimeMs: 300_000 } }),
+    'the reference footage preset': presetConfig('reference', { maxSessionMs: 90_000 }),
   };
   for (const [name, config] of Object.entries(extremes)) {
     it(`stays valid and deterministic with ${name}`, () => {

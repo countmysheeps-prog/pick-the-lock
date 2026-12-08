@@ -3,13 +3,18 @@
  * game core and prints averages. A precursor to the full simulation engine (Milestone 6);
  * the bots are far more consistent than people, so read the numbers as relative.
  *
- *   npm run sim
+ *   npm run sim              (V2 default)
+ *   npm run sim -- reference (the footage-measured rule set)
  */
-import { createConfig } from '../src/core/config';
 import type { Summary } from '../src/core/game';
+import { presetById, presetConfig } from '../src/core/presets';
 import { botRound } from '../tests/helpers';
 
-const config = createConfig({ core: { maxSessionMs: 600_000 } });
+// The preset id is the first argument; read it without needing Node's type definitions.
+const argv = (globalThis as { process?: { argv: string[] } }).process?.argv ?? [];
+const preset = presetById(argv[2]);
+const config = presetConfig(preset.id, { maxSessionMs: 600_000 });
+console.log(`rule set: ${preset.label}`);
 const SESSIONS = 60;
 const bots = [
   { name: 'sloppy', noiseMs: 90, boostChance: 0.1 },
