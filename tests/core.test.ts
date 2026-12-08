@@ -1,32 +1,21 @@
 import { describe, expect, it } from 'vitest';
 import { directedDistance, norm360, separation, signedDelta } from '../src/core/angles';
-import { createConfig, DEFAULT_CONFIG } from '../src/core/config';
+import { createConfig, DEFAULT_CONFIG, phaseIndexAt } from '../src/core/config';
+import { IntelligentDirector } from '../src/core/director';
 import { GameCore, type GameEvent } from '../src/core/game';
-import { hitWindowMs } from '../src/core/hitDetection';
-import { replay, type RecordedInput } from '../src/core/replay';
-import { Rng, stream } from '../src/core/rng';
-import { BasicDirector, type TargetDirector } from '../src/core/targetDirector';
+import { arrival } from '../src/core/lookahead';
+import { coveredDegrees, freeSegments, pointAt, totalLength, union } from '../src/core/occupancy';
+import { replay } from '../src/core/replay';
+import { stream } from '../src/core/rng';
+import { lifetimeMs, widthAt } from '../src/core/targets';
+import { botRound, eta, scripted } from './helpers';
 
 const cfg = createConfig();
+const still = createConfig({ core: { shrinkRate: 0 } }); // targets that never shrink, for geometry tests
+const LIFE = lifetimeMs(cfg.core.yellowWidth, cfg.core); // 6666.67 ms
 
-/** Director that places targets at scripted distances ahead of the needle. */
-function scripted(specs: { d: number; type?: 'yellow' | 'blue' }[]): TargetDirector {
-  let i = 0;
-  return {
-    requestTargets(ctx) {
-      if (ctx.targets.length > 0) return [];
-      const s = specs[i++ % specs.length];
-      return [{ type: s.type ?? 'yellow', center: norm360(ctx.needleAngle + ctx.dir * s.d), spawnDistance: s.d }];
-    },
-  };
-}
-
-/** Time at which the needle (at its current speed) reaches `offset` degrees past the first target's centre. */
-function timeToTarget(game: GameCore, now: number, offset = 0): number {
-  const target = game.targets[0];
-  const d = directedDistance(game.angleAt(now), target.center, game.direction) + offset;
-  return now + (d / game.speed) * 1000;
-}
+/** Timestamp at which the needle is `offset` degrees past the centre of a target `distance` degrees ahead at t = 0. */
+const at = (distance: number, offset = 0, speed = 180) => ((distance + offset) / speed) * 1000;
 
 describe('angles', () => {
   it('wraps correctly at 0 and 360', () => {
@@ -43,165 +32,263 @@ describe('angles', () => {
 
 describe('needle', () => {
   it('moves at the constant normal speed and wraps past 360', () => {
-    const g = new GameCore(cfg, 1);
+    const g = new GameCore(cfg, 1, scripted([]));
     expect(g.angleAt(1000)).toBeCloseTo(180);
     expect(g.angleAt(2500)).toBeCloseTo(90);
   });
 
   it('boost uses the constant boosted speed and preserves angular continuity', () => {
-    const g = new GameCore(cfg, 1);
+    const g = new GameCore(cfg, 1, scripted([]));
     const before = g.angleAt(500);
     g.setBoost(true, 500);
     expect(g.angleAt(500)).toBeCloseTo(before);
-    expect(g.angleAt(1000)).toBeCloseTo(norm360(before + 180)); // 360 deg/s for 0.5 s
+    expect(g.angleAt(1000)).toBeCloseTo(norm360(before + 180));
     const atRelease = g.angleAt(1000);
     g.setBoost(false, 1000);
     expect(g.angleAt(1000)).toBeCloseTo(atRelease);
     expect(g.angleAt(1500)).toBeCloseTo(norm360(atRelease + 90));
+    expect(g.summary().boostMs).toBe(500);
+  });
+
+  it('a hit reverses direction exactly once', () => {
+    const g = new GameCore(still, 1, scripted([{ center: 90 }]));
+    const t = at(90);
+    const events = g.press(t);
+    expect(events.map((e) => e.kind)).toEqual(['hit']);
+    expect(g.direction).toBe(-1);
+    expect(g.angleAt(t + 100)).toBeCloseTo(90 - 18);
   });
 });
 
-describe('hits', () => {
-  it('a hit scores, removes the target, spawns the next and reverses direction exactly once', () => {
-    const g = new GameCore(cfg, 1, scripted([{ d: 90 }]));
-    const first = g.targets[0];
-    const t = timeToTarget(g, 0);
-    const events = g.press(t);
-    expect(events.map((e) => e.kind)).toEqual(['hit', 'spawn']);
-    expect(g.direction).toBe(-1);
-    expect(g.score).toBe(cfg.core.yellowPoints + cfg.precision.perfectBonus);
-    expect(g.targets).toHaveLength(1);
-    expect(g.targets[0].id).not.toBe(first.id);
-    // Needle now travels backwards from the hit position.
-    expect(g.angleAt(t + 100)).toBeCloseTo(norm360(90 - 18));
+describe('target lifecycle', () => {
+  it('each target ages independently and a new one starts at full width late in the game', () => {
+    const g = new GameCore(cfg, 1, scripted([{ center: 90, nextDelayMs: 4000 }, { center: 250 }]));
+    g.advanceTo(5000);
+    const [older, newer] = g.targets;
+    expect(g.widthOf(older, 5000)).toBeCloseTo(40 - 5 * 6);
+    expect(g.widthOf(newer, 5000)).toBeCloseTo(40 - 1 * 6);
+    expect(g.widthOf(newer, newer.spawnTime)).toBe(cfg.core.yellowWidth);
+    // Constant rate for both.
+    expect(g.widthOf(older, 5000) - g.widthOf(older, 6000)).toBeCloseTo(6);
+    expect(g.widthOf(newer, 5000) - g.widthOf(newer, 6000)).toBeCloseTo(6);
   });
 
-  it('blue hits award points and time without resetting shrink progression', () => {
-    const g = new GameCore(cfg, 1, scripted([{ d: 90, type: 'blue' }]));
-    const t = timeToTarget(g, 0);
-    const widthBefore = g.widthAt(t);
-    const [hit] = g.press(t);
-    expect(hit.kind).toBe('hit');
-    expect(g.endsAt).toBe(cfg.core.startTimeMs + cfg.core.blueTimeMs);
-    expect(g.remainingAt(t)).toBe(cfg.core.startTimeMs + cfg.core.blueTimeMs - t);
-    expect(g.widthAt(t)).toBe(widthBefore);
-    expect(g.widthAt(10_000)).toBeCloseTo(cfg.core.initialWidth - 10 * cfg.core.shrinkRate);
+  it('width is never negative', () => {
+    expect(widthAt({ initialWidth: 40, shrinkRate: 6, spawnTime: 0 }, 1e9)).toBe(0);
+    expect(widthAt({ initialWidth: 40, shrinkRate: 6, spawnTime: 500 }, 0)).toBe(40);
   });
 
-  it('evaluates target boundaries consistently (edge inclusive, just outside misses)', () => {
-    const half = cfg.core.initialWidth / 2;
+  it('expires exactly at its lifetime, as its own event and not as a miss', () => {
+    const g = new GameCore(cfg, 1, scripted([{ center: 90 }]));
+    expect(g.advanceTo(LIFE - 1)).toEqual([]);
+    const events = g.advanceTo(LIFE + 1);
+    expect(events).toHaveLength(1);
+    expect(events[0].kind).toBe('expire');
+    expect(events[0].t).toBeCloseTo(LIFE);
+    expect(g.targets).toHaveLength(0);
+    const s = g.summary();
+    expect(s.misses).toBe(0);
+    expect(s.expiredYellow).toBe(1);
+    expect(g.allTargets[0].state).toBe('expired');
+    expect(g.cooldownRemainingAt(LIFE + 1)).toBe(0);
+  });
+
+  it('an expired target cannot score', () => {
+    const g = new GameCore(cfg, 1, scripted([{ center: 90 }]));
+    // The needle is over 90 degrees again at 6500 ms (lap 3) and 8500 ms (lap 4, after expiry).
+    const [e] = g.press(8500);
+    expect(e.kind).toBe('expire');
+    expect(g.score).toBe(0);
+    expect(g.summary().misses).toBe(1);
+  });
+
+  it('a shrinking target is judged at its width at the moment of the press', () => {
+    // At 6500 ms the needle is on the centre and the target is 1 degree wide: a centre press hits.
+    const centre = new GameCore(cfg, 1, scripted([{ center: 90 }]));
+    expect(centre.press(6500).at(-1)!.kind).toBe('hit');
+    // 3 degrees early is inside the original 40 degrees but outside the current 1 degree.
+    const edge = new GameCore(cfg, 1, scripted([{ center: 90 }]));
+    expect(edge.press(6500 - at(3)).at(-1)!.kind).toBe('miss');
+  });
+
+  it('target properties never change after spawning, and blue time does not reset ages', () => {
+    const g = new GameCore(cfg, 1, scripted([{ center: 90, type: 'blue', nextDelayMs: 100 }, { center: 250 }]));
+    g.advanceTo(200);
+    const other = g.targets[1];
+    const snapshot = { ...other };
+    const widthBefore = g.widthOf(other, at(90));
+    const [hit] = g.press(at(90));
+    expect(hit.kind === 'hit' && hit.timeAwardedMs).toBe(cfg.core.blueTimeMs);
+    expect(g.widthOf(other, at(90))).toBe(widthBefore);
+    g.advanceTo(3000);
+    expect({ ...other }).toEqual(snapshot);
+  });
+});
+
+describe('spawn scheduler', () => {
+  it('spawns targets without any player input, alongside existing ones', () => {
+    const g = new GameCore(cfg, 3);
+    const events = g.advanceTo(4000);
+    expect(g.log.filter((e) => e.kind === 'spawn').length).toBeGreaterThanOrEqual(2);
+    expect(g.summary().maxPopulation).toBeGreaterThanOrEqual(2);
+    expect(events.some((e) => e.kind === 'hit')).toBe(false);
+  });
+
+  it('defers instead of exceeding the population ceiling, and never deadlocks', () => {
+    const g = new GameCore(cfg, 3);
+    g.advanceTo(7000); // still in the introduction: at most 2 targets
+    expect(g.summary().maxPopulation).toBeLessThanOrEqual(cfg.phases[0].maxTargets);
+    expect(g.log.some((e) => e.kind === 'defer' && e.reason === 'population')).toBe(true);
+    g.advanceTo(1e9);
+    expect(g.over).toBe(true);
+    // Once targets expire, spawning resumes.
+    expect(g.log.filter((e) => e.kind === 'spawn').length).toBeGreaterThan(6);
+  });
+
+  it('refills promptly when the dial falls below the phase minimum', () => {
+    const g = new GameCore(cfg, 5);
+    const target = g.targets[0];
+    const a = eta(g, target, 0);
+    g.advanceTo(a.entryTime);
+    const before = g.targets.length;
+    const t = (a.entryTime + a.exitTime) / 2;
+    expect(g.press(t).some((e) => e.kind === 'hit')).toBe(true);
+    if (before === 1) {
+      g.advanceTo(t + cfg.generation.refillDelayMs + 1);
+      expect(g.targets.length).toBeGreaterThanOrEqual(1);
+    }
+  });
+
+  it('survives a dial with no room: defers and keeps running', () => {
+    const crowded = createConfig({
+      core: { yellowWidth: 110, blueWidth: 110, shrinkRate: 1 },
+      phases: [{ name: 'Crowded', fromMs: 0, minTargets: 3, maxTargets: 10, maxCoverage: 0.9, spawnIntervalMs: [60, 80], patterns: { rapid: 1 } }],
+    });
+    const g = new GameCore(crowded, 9);
+    g.advanceTo(1e9);
+    expect(g.over).toBe(true);
+    const reasons = new Set(g.log.flatMap((e) => (e.kind === 'defer' ? [e.reason] : [])));
+    expect(reasons.size).toBeGreaterThan(0);
+    expect(g.summary().maxPopulation).toBeLessThanOrEqual(3);
+  });
+});
+
+describe('hit detection', () => {
+  it('evaluates boundaries consistently (edge inclusive, just outside misses)', () => {
+    const half = still.core.yellowWidth / 2;
     for (const [offset, expected] of [
       [-(half - 0.01), 'hit'],
       [half - 0.01, 'hit'],
       [-(half + 0.5), 'miss'],
       [half + 0.5, 'miss'],
     ] as const) {
-      const c = createConfig({ core: { shrinkRate: 0 } });
-      const g = new GameCore(c, 1, scripted([{ d: 90 }]));
-      const [e] = g.press(timeToTarget(g, 0, offset));
-      expect(e.kind).toBe(expected);
+      const g = new GameCore(still, 1, scripted([{ center: 90 }]));
+      expect(g.press(at(90, offset))[0].kind).toBe(expected);
     }
   });
 
   it('reports signed timing error: early is negative, late is positive', () => {
-    const early = new GameCore(cfg, 1, scripted([{ d: 90 }]));
-    const [e1] = early.press(timeToTarget(early, 0, -5));
+    const early = new GameCore(still, 1, scripted([{ center: 90 }]));
+    const [e1] = early.press(at(90, -5));
     expect(e1.kind === 'hit' && e1.angularError).toBeCloseTo(-5);
-    const late = new GameCore(cfg, 1, scripted([{ d: 90 }]));
-    const [e2] = late.press(timeToTarget(late, 0, 5));
+    const late = new GameCore(still, 1, scripted([{ center: 90 }]));
+    const [e2] = late.press(at(90, 5));
     expect(e2.kind === 'hit' && e2.angularError).toBeCloseTo(5);
     expect(e2.kind === 'hit' && e2.timingErrorMs).toBeCloseTo((5 / 180) * 1000);
   });
 
-  it('resolves multiple simultaneous targets deterministically', () => {
-    const two: TargetDirector = {
-      requestTargets: (ctx) =>
-        ctx.targets.length
-          ? []
-          : [
-              { type: 'yellow', center: 90, spawnDistance: 90 },
-              { type: 'blue', center: 100, spawnDistance: 100 },
-            ],
-    };
-    const run = () => {
-      const g = new GameCore(cfg, 1, two);
-      return g.press((97 / 180) * 1000)[0]; // 97 deg: inside both, nearer the blue at 100
-    };
-    const a = run();
-    const b = run();
-    expect(a).toEqual(b);
-    expect(a.kind === 'hit' && a.target.type).toBe('blue');
+  it('with overlapping targets, the one hit nearest its centre wins', () => {
+    const g = new GameCore(still, 1, scripted([{ center: 90, nextDelayMs: 10 }, { center: 100, type: 'blue' }]));
+    const e = g.press(at(97)).at(-1)!;
+    expect(e.kind === 'hit' && e.target.type).toBe('blue');
   });
-});
 
-describe('misses and cooldown', () => {
-  it('a miss starts the configured cooldown and resets the combo', () => {
-    const g = new GameCore(cfg, 1, scripted([{ d: 180 }]));
-    const [e] = g.press(100);
-    expect(e.kind).toBe('miss');
-    expect(g.cooldownRemainingAt(100)).toBe(cfg.core.missCooldownMs);
-    expect(g.cooldownRemainingAt(100 + cfg.core.missCooldownMs)).toBe(0);
+  it('a miss starts the cooldown, resets the streak and records uncertainty about the intended target', () => {
+    const g = new GameCore(still, 1, scripted([{ center: 90, nextDelayMs: 10 }, { center: 140 }]));
+    const alone = g.press(at(40)).at(-1)!; // 30 degrees outside one target, far from the other
+    expect(alone.kind === 'miss' && alone.intendedTargetId).toBe(1);
+    expect(g.cooldownRemainingAt(at(40))).toBe(still.core.missCooldownMs);
     expect(g.combo).toBe(0);
+
+    const g2 = new GameCore(still, 1, scripted([{ center: 90, nextDelayMs: 10 }, { center: 140 }]));
+    const between = g2.press(at(115)).at(-1)!; // midway: either could have been meant
+    expect(between.kind === 'miss' && between.intendedTargetId).toBeNull();
+    expect(between.kind === 'miss' && between.plausibleTargetIds).toEqual([1, 2]);
   });
 
   it('inputs during cooldown cannot score and do not queue', () => {
-    const g = new GameCore(cfg, 1, scripted([{ d: 90 }]));
-    g.press(100); // miss at 18 deg
-    const onTarget = timeToTarget(g, 100); // 500 ms: still inside the 600 ms cooldown
-    const [blocked] = g.press(onTarget);
+    const g = new GameCore(still, 1, scripted([{ center: 90 }]));
+    g.press(100); // miss
+    const [blocked] = g.press(at(90)); // on target at 500 ms, inside the 600 ms cooldown
     expect(blocked.kind).toBe('blocked');
     expect(g.score).toBe(0);
-    expect(g.targets).toHaveLength(1);
-    // After the cooldown nothing fires on its own; a fresh on-target press works.
-    expect(g.advanceTo(onTarget + 1000)).toEqual([]);
+    expect(g.advanceTo(2000)).toEqual([]); // nothing fires later on its own
     expect(g.score).toBe(0);
-    const [hit] = g.press(timeToTarget(g, onTarget + 1000));
-    expect(hit.kind).toBe('hit');
+    expect(g.press(at(90) + 2000)[0].kind).toBe('hit'); // one lap later
   });
 
   it('debounces repeated presses', () => {
-    const g = new GameCore(cfg, 1, scripted([{ d: 180 }]));
+    const g = new GameCore(still, 1, scripted([{ center: 180 }]));
     g.press(100);
     expect(g.press(105)).toEqual([]);
     expect(g.summary().blockedPresses).toBe(0);
   });
 });
 
-describe('shrinking', () => {
-  it('shrinks at the constant configured rate and never below the minimum', () => {
-    const g = new GameCore(cfg, 1);
-    const { initialWidth, minWidth, shrinkRate } = cfg.core;
-    expect(g.widthAt(0)).toBe(initialWidth);
-    expect(g.widthAt(4000) - g.widthAt(5000)).toBeCloseTo(shrinkRate);
-    expect(g.widthAt(20_000) - g.widthAt(21_000)).toBeCloseTo(shrinkRate);
-    const long = new GameCore(createConfig({ core: { startTimeMs: 10_000_000 } }), 1);
-    expect(long.widthAt(5_000_000)).toBe(minWidth);
+describe('simultaneous events', () => {
+  it('a press at the exact instant a target expires is a miss', () => {
+    const short = createConfig({ core: { yellowWidth: 30, shrinkRate: 10 } }); // lifetime 3000 ms
+    const g = new GameCore(short, 1, scripted([{ center: 180 }]));
+    const events = g.press(3000); // needle is exactly on the centre at 3000 ms
+    expect(events.map((e) => e.kind)).toEqual(['expire', 'miss']);
   });
 
-  it('computes effective hit windows', () => {
-    expect(hitWindowMs(30, 180)).toBeCloseTo(166.7, 1);
-    expect(hitWindowMs(30, 360)).toBeCloseTo(83.3, 1);
-    expect(hitWindowMs(30, 540)).toBeCloseTo(55.6, 1);
+  it('a press at or after the end time is rejected', () => {
+    const g = new GameCore(still, 1, scripted([{ center: 90 }]));
+    const events = g.press(still.core.startTimeMs);
+    expect(events.map((e) => e.kind)).toEqual(['gameover']);
+    expect(g.press(still.core.startTimeMs + 5)).toEqual([]);
+    expect(g.setBoost(true, still.core.startTimeMs + 5)).toEqual([]);
+    expect(g.summary().hits).toBe(0);
+    expect(g.allTargets[0].state).toBe('gameover');
+  });
+
+  it('an input stamped before the core clock is treated as happening now', () => {
+    const g = new GameCore(still, 1, scripted([{ center: 90 }]));
+    g.advanceTo(at(90));
+    const [e] = g.press(at(90) - 30);
+    expect(e.kind === 'hit' && e.t).toBe(at(90));
   });
 });
 
-describe('game over', () => {
-  it('ends when the timer expires and nothing can score afterwards', () => {
-    const g = new GameCore(cfg, 1, scripted([{ d: 90 }]));
-    expect(g.advanceTo(cfg.core.startTimeMs - 1)).toEqual([]);
-    const [over] = g.advanceTo(cfg.core.startTimeMs);
-    expect(over).toEqual({ kind: 'gameover', t: cfg.core.startTimeMs });
-    expect(g.over).toBe(true);
-    expect(g.press(cfg.core.startTimeMs + 10)).toEqual([]);
-    expect(g.setBoost(true, cfg.core.startTimeMs + 10)).toEqual([]);
-    expect(g.score).toBe(0);
+describe('time economy', () => {
+  it('blue hits award points and time; the countdown is exact', () => {
+    const g = new GameCore(still, 1, scripted([{ center: 90, type: 'blue' }]));
+    const t = at(90);
+    g.press(t);
+    expect(g.score).toBe(still.core.bluePoints);
+    expect(g.endsAt).toBe(still.core.startTimeMs + still.core.blueTimeMs);
+    expect(g.remainingAt(t)).toBe(still.core.startTimeMs + still.core.blueTimeMs - t);
+    expect(g.advanceTo(g.endsAt - 1).filter((e) => e.kind !== 'defer')).toEqual([]);
+    expect(g.advanceTo(g.endsAt).map((e) => e.kind)).toEqual(['gameover']);
+    expect(g.summary().timeRecoveryRatio).toBeCloseTo(still.core.blueTimeMs / g.endsAt);
   });
 
-  it('a press at or after the end time is rejected even if no frame noticed the end yet', () => {
-    const g = new GameCore(cfg, 1, scripted([{ d: 90 }]));
-    const events = g.press(cfg.core.startTimeMs);
-    expect(events.map((e) => e.kind)).toEqual(['gameover']);
-    expect(g.summary().hits).toBe(0);
+  it('respects the session limit when enabled', () => {
+    const limited = createConfig({ core: { shrinkRate: 0, startTimeMs: 10_000, maxSessionMs: 10_500 } });
+    const g = new GameCore(limited, 1, scripted([{ center: 90, type: 'blue' }]));
+    const hit = g.press(at(90))[0];
+    expect(hit.kind === 'hit' && hit.timeAwardedMs).toBe(500);
+    expect(g.endsAt).toBe(10_500);
+  });
+
+  it('respects the time bank cap when enabled', () => {
+    const capped = createConfig({ core: { shrinkRate: 0, startTimeMs: 10_000, maxRemainingMs: 10_000 } });
+    const g = new GameCore(capped, 1, scripted([{ center: 90, type: 'blue' }]));
+    const t = at(90); // 500 ms in: 9500 ms left, so only 500 ms of the bonus fits under the cap
+    const [hit] = g.press(t);
+    expect(hit.kind === 'hit' && hit.timeAwardedMs).toBe(500);
+    expect(g.remainingAt(t)).toBe(10_000);
   });
 });
 
@@ -211,13 +298,80 @@ describe('configuration', () => {
     expect(() => {
       (g.config.core as { normalSpeed: number }).normalSpeed = 999;
     }).toThrow();
-    expect(g.config.core.normalSpeed).toBe(DEFAULT_CONFIG.core.normalSpeed);
+    expect(() => {
+      (g.config.phases[0] as { maxTargets: number }).maxTargets = 99;
+    }).toThrow();
     expect(() => new GameCore({ ...DEFAULT_CONFIG }, 1)).toThrow();
   });
 
   it('rejects invalid configurations', () => {
     expect(() => createConfig({ core: { boostedSpeed: 100 } })).toThrow(/Boosted speed/);
-    expect(() => createConfig({ core: { minWidth: 80 } })).toThrow();
+    expect(() => createConfig({ core: { yellowWidth: 0 } })).toThrow();
+    expect(() => createConfig({ phases: [] })).toThrow();
+  });
+
+  it('phases follow elapsed time only', () => {
+    expect(phaseIndexAt(cfg, 0)).toBe(0);
+    expect(phaseIndexAt(cfg, 7999)).toBe(0);
+    expect(phaseIndexAt(cfg, 8000)).toBe(1);
+    expect(phaseIndexAt(cfg, 1e9)).toBe(cfg.phases.length - 1);
+  });
+});
+
+describe('occupancy', () => {
+  it('merges arcs, including across the zero boundary', () => {
+    expect(union([{ center: 0, half: 10 }])).toEqual([[0, 10], [350, 360]]);
+    expect(coveredDegrees([{ center: 0, half: 10 }, { center: 15, half: 10 }])).toBeCloseTo(35);
+    expect(coveredDegrees([{ center: 90, half: 20 }, { center: 90, half: 5 }])).toBeCloseTo(40);
+    expect(coveredDegrees([{ center: 10, half: 200 }])).toBe(360);
+  });
+
+  it('free space is the complement and sampling stays inside it', () => {
+    const blocked = [{ center: 0, half: 30 }, { center: 180, half: 45 }];
+    const free = freeSegments(blocked);
+    expect(totalLength(free)).toBeCloseTo(360 - 60 - 90);
+    for (let i = 0; i < 200; i++) {
+      const a = pointAt(free, i / 200);
+      expect(separation(a, 0)).toBeGreaterThanOrEqual(30 - 1e-9);
+      expect(separation(a, 180)).toBeGreaterThanOrEqual(45 - 1e-9);
+    }
+  });
+});
+
+describe('lookahead', () => {
+  const target = { center: 200, spawnTime: 0, initialWidth: 40, shrinkRate: 6, expireTime: LIFE };
+
+  it('entry and exit times land exactly on the shrinking edges', () => {
+    for (const speed of [180, 360]) {
+      for (const dir of [1, -1] as const) {
+        const a = arrival(target, 10, dir, speed, 300);
+        expect(a.reachable).toBe(true);
+        for (const [time, sign] of [[a.entryTime, -1], [a.exitTime, 1]] as const) {
+          const angle = norm360(10 + (dir * speed * (time - 300)) / 1000);
+          const half = widthAt(target, time) / 2;
+          expect(signedDelta(target.center, angle) * dir).toBeCloseTo(sign * half, 6);
+        }
+        expect(a.windowMs).toBeLessThan((40 / speed) * 1000); // shrinking narrows the window
+        expect(a.marginMs).toBeCloseTo(LIFE - a.entryTime);
+      }
+    }
+  });
+
+  it('boost arrives sooner; a dying target can be reachable only with boost, or not at all', () => {
+    const late = 5000;
+    const normal = arrival(target, 250, 1, 180, late); // 310 degrees of travel: 1.7 s, past expiry
+    const boosted = arrival(target, 250, 1, 360, late);
+    expect(normal.reachable).toBe(false);
+    expect(boosted.reachable).toBe(true);
+    expect(boosted.widthAtEntry).toBeLessThan(6);
+    expect(arrival(target, 250, 1, 360, LIFE).reachable).toBe(false);
+    expect(arrival(target, 10, 1, 180, 0, 500).reachable).toBe(false); // game ends first
+  });
+
+  it('reports an immediate window when the needle is already inside', () => {
+    const a = arrival(target, 205, 1, 180, 0);
+    expect(a.entryTime).toBe(0);
+    expect(a.windowMs).toBeGreaterThan(0);
   });
 });
 
@@ -231,57 +385,31 @@ describe('randomness', () => {
   });
 
   it('cosmetic draws cannot influence gameplay generation', () => {
-    const centers = (cosmeticDraws: number) => {
+    const spawns = (cosmeticDraws: number) => {
       const cosmetic = stream(7, 'cosmetic');
       for (let i = 0; i < cosmeticDraws; i++) cosmetic.next();
       const g = new GameCore(cfg, 7);
-      const out: number[] = [];
-      let now = 0;
-      for (let i = 0; i < 20; i++) {
-        now = timeToTarget(g, now);
-        g.press(now);
-        out.push(g.targets[0].center);
-      }
-      return out;
+      g.advanceTo(1e9);
+      return g.allTargets.map((t) => [t.center, t.type, t.spawnTime]);
     };
-    expect(centers(0)).toEqual(centers(1000));
+    expect(spawns(0)).toEqual(spawns(1000));
   });
 });
 
-/** A bot with seeded timing noise, used to exercise whole rounds. */
-function botInputs(seed: number, noiseDeg: number, boostChance = 0.3): RecordedInput[] {
-  const g = new GameCore(cfg, seed);
-  const noise = new Rng(seed ^ 0xabcdef);
-  const inputs: RecordedInput[] = [];
-  let now = 0;
-  const send = (input: RecordedInput) => {
-    inputs.push(input);
-    if (input.type === 'press') g.press(input.t);
-    else g.setBoost(input.type === 'boostOn', input.t);
-  };
-  while (!g.over && inputs.length < 5000) {
-    const boost = noise.next() < boostChance;
-    if (boost !== g.boosted) send({ t: now, type: boost ? 'boostOn' : 'boostOff' });
-    now = Math.max(now, g.cooldownRemainingAt(now) + now);
-    now = timeToTarget(g, now, noise.range(-noiseDeg, noiseDeg));
-    send({ t: now, type: 'press' });
-  }
-  return inputs;
-}
-
 describe('determinism and replay', () => {
   it('identical seeds and inputs reproduce identical outcomes', () => {
-    const inputs = botInputs(123, 18);
+    const { game, inputs } = botRound(cfg, 123, { noiseMs: 80 });
     const a = replay({ config: cfg, seed: 123, inputs });
     const b = replay({ config: cfg, seed: 123, inputs });
-    expect(a.log).toEqual(b.log);
-    expect(a.summary()).toEqual(b.summary());
-    expect(a.summary().hits).toBeGreaterThan(10);
-    expect(a.summary().misses).toBeGreaterThan(0);
+    expect(a.log).toEqual(game.log);
+    expect(b.log).toEqual(game.log);
+    expect(a.summary()).toEqual(game.summary());
+    expect(game.summary().hits).toBeGreaterThan(10);
+    expect(game.summary().misses).toBeGreaterThan(0);
   });
 
   it('outcomes are identical at 30, 60 and 120 FPS and with frame drops', () => {
-    const inputs = botInputs(99, 15);
+    const { game, inputs } = botRound(cfg, 99, { noiseMs: 45 });
     const runAt = (frameMs: (i: number) => number) => {
       const g = new GameCore(cfg, 99);
       let frame = 0;
@@ -299,75 +427,114 @@ describe('determinism and replay', () => {
       }
       return { log: g.log, summary: g.summary() };
     };
-    const at30 = runAt(() => 1000 / 30);
-    const at60 = runAt(() => 1000 / 60);
-    const at120 = runAt(() => 1000 / 120);
-    const choppy = runAt((n) => (n % 37 === 0 ? 400 : 1000 / 60));
-    expect(at60).toEqual(at30);
-    expect(at120).toEqual(at30);
-    expect(choppy).toEqual(at30);
+    const reference = { log: game.log, summary: game.summary() };
+    expect(runAt(() => 1000 / 30)).toEqual(reference);
+    expect(runAt(() => 1000 / 60)).toEqual(reference);
+    expect(runAt(() => 1000 / 120)).toEqual(reference);
+    expect(runAt((n) => (n % 37 === 0 ? 400 : 1000 / 60))).toEqual(reference);
+  });
+
+  it('the same seed generates the same first decision', () => {
+    const ctx = { t: 0, needleAngle: 0, dir: 1 as const, remainingMs: 30000, targets: [], phaseIndex: 0, phase: cfg.phases[0], config: cfg };
+    expect(new IntelligentDirector(5).decide(ctx)).toEqual(new IntelligentDirector(5).decide(ctx));
   });
 });
 
-describe('target generation', () => {
-  it('obeys all placement constraints across thousands of spawns and many seeds', () => {
+/** Check every hard generation rule at the moment of each spawn. */
+function auditSpawns(config: typeof cfg, game: GameCore): { spawns: number; blues: number; patterns: Set<string> } {
+  const g = config.generation;
+  const active = new Map<number, Extract<GameEvent, { kind: 'spawn' }>['target']>();
+  let spawns = 0;
+  let blues = 0;
+  const patterns = new Set<string>();
+  for (const e of game.log) {
+    if (e.kind === 'hit' || e.kind === 'expire') active.delete(e.target.id);
+    if (e.kind !== 'spawn') continue;
+    const target = e.target;
+    const phase = config.phases[target.phase];
+    spawns++;
+    if (target.type === 'blue') blues++;
+    patterns.add(target.pattern);
+    expect(target.center).toBeGreaterThanOrEqual(0);
+    expect(target.center).toBeLessThan(360);
+    expect(target.phase).toBe(phaseIndexAt(config, e.t));
+    // Population and coverage ceilings.
+    expect(active.size + 1).toBeLessThanOrEqual(phase.maxTargets);
+    const arcs = [...active.values(), target].map((x) => ({ center: x.center, half: widthAt(x, e.t) / 2 }));
+    expect(coveredDegrees(arcs) / 360).toBeLessThanOrEqual(phase.maxCoverage + 1e-9);
+    // Separation from every other target.
+    for (const other of active.values()) {
+      const gap = separation(other.center, target.center) - widthAt(other, e.t) / 2 - target.initialWidth / 2;
+      expect(gap).toBeGreaterThanOrEqual(g.minSeparation - 1e-6);
+    }
+    // Never under the needle; preparation time holds even at boosted speed, in either direction.
+    for (const dir of [1, -1] as const) {
+      const soonest = arrival(target, target.needleAngleAtSpawn, dir, config.core.boostedSpeed, e.t);
+      expect(soonest.entryTime - e.t).toBeGreaterThan(0);
+    }
+    const d = e.decision!;
+    expect(d.boostedArrivalMs).toBeGreaterThanOrEqual(g.minPreparationMs - 1e-6);
+    // Reachable at normal speed with a usable window.
+    expect(d.normalArrivalMs).toBeLessThan(lifetimeMs(target.initialWidth, config.core));
+    active.set(target.id, target);
+  }
+  return { spawns, blues, patterns };
+}
+
+describe('procedural generation', () => {
+  it('respects every hard constraint across hundreds of sessions', () => {
     let spawns = 0;
     let blues = 0;
-    for (let seed = 1; seed <= 150; seed++) {
-      const g = new GameCore(cfg, seed);
-      const check = (e: GameEvent, needleAngle: number, t: number) => {
-        if (e.kind !== 'spawn') return;
-        spawns++;
-        if (e.target.type === 'blue') blues++;
-        const width = g.widthAt(t);
-        const d = directedDistance(needleAngle, e.target.center, g.direction);
-        expect(d).toBeCloseTo(e.target.spawnDistance, 6);
-        expect(d).toBeGreaterThanOrEqual(cfg.generation.minSpawnDistance);
-        expect(d).toBeLessThanOrEqual(cfg.generation.maxSpawnDistance);
-        // Not under the needle, and reachable no sooner than the preparation time even when boosted.
-        expect(((d - width / 2) / cfg.core.boostedSpeed) * 1000).toBeGreaterThanOrEqual(cfg.generation.minPreparationMs);
-        expect(e.target.center).toBeGreaterThanOrEqual(0);
-        expect(e.target.center).toBeLessThan(360);
-      };
-      g.log.forEach((e) => check(e, 0, 0));
-      let now = 0;
-      while (!g.over) {
-        now = timeToTarget(g, now);
-        const presented = g.targets[0];
-        const events = g.press(now);
-        const angle = g.angleAt(now);
-        events.forEach((e) => check(e, angle, now));
-        // A presented target never relocates: the hit target is the one we aimed at, where we saw it.
-        const hit = events.find((e) => e.kind === 'hit');
-        if (hit && hit.kind === 'hit') expect(hit.target).toBe(presented);
-      }
+    const patterns = new Set<string>();
+    const long = createConfig({ core: { startTimeMs: 60_000 } });
+    for (let seed = 1; seed <= 200; seed++) {
+      const { game } = botRound(long, seed, { noiseMs: seed % 3 === 0 ? 80 : 25, boostChance: (seed % 5) / 5 });
+      const r = auditSpawns(long, game);
+      spawns += r.spawns;
+      blues += r.blues;
+      r.patterns.forEach((p) => patterns.add(p));
+      // Positions never move, and every target ends in a definite state.
+      for (const t of game.allTargets) expect(t.state).not.toBe('active');
     }
-    expect(spawns).toBeGreaterThan(5000);
-    const blueShare = blues / spawns;
-    expect(blueShare).toBeGreaterThan(0.17);
-    expect(blueShare).toBeLessThan(0.23);
+    expect(spawns).toBeGreaterThan(8000);
+    expect(blues / spawns).toBeGreaterThan(0.17);
+    expect(blues / spawns).toBeLessThan(0.23);
+    expect([...patterns].sort()).toEqual(['choice', 'mixed', 'pingpong', 'rapid', 'sweep']);
   });
 
-  it('keeps simultaneous targets from overlapping', () => {
-    const c = createConfig({ generation: { simultaneousTargets: 3 } });
-    for (let seed = 1; seed <= 50; seed++) {
-      const g = new GameCore(c, seed);
-      let now = 0;
-      for (let i = 0; i < 40 && !g.over; i++) {
-        const width = g.widthAt(now);
-        const ts = g.targets;
-        expect(ts).toHaveLength(3);
-        for (let a = 0; a < ts.length; a++)
-          for (let b = a + 1; b < ts.length; b++)
-            expect(separation(ts[a].center, ts[b].center)).toBeGreaterThanOrEqual(width);
-        now = timeToTarget(g, now);
-        g.press(now);
-      }
-    }
+  it('the playfield grows from single targets into a multi-target field', () => {
+    const long = createConfig({ core: { startTimeMs: 90_000 } });
+    const g = new GameCore(long, 11);
+    g.advanceTo(7_900);
+    const early = g.summary().maxPopulation;
+    g.advanceTo(89_000);
+    expect(early).toBeLessThanOrEqual(2);
+    expect(g.summary().maxPopulation).toBeGreaterThanOrEqual(4);
+    expect(g.log.filter((e) => e.kind === 'phase').map((e) => e.kind === 'phase' && e.name)).toEqual(long.phases.map((p) => p.name));
   });
+});
 
-  it('the same seed generates the same targets', () => {
-    const ctx = { t: 0, needleAngle: 0, dir: 1 as const, width: 40, remainingMs: 30000, targets: [], config: cfg };
-    expect(new BasicDirector(5).requestTargets(ctx)).toEqual(new BasicDirector(5).requestTargets(ctx));
-  });
+describe('stress', () => {
+  const extremes = {
+    'very narrow targets': createConfig({ core: { yellowWidth: 6, blueWidth: 6, shrinkRate: 1 } }),
+    'very high boost speed': createConfig({ core: { boostedSpeed: 1440 } }),
+    'very frequent expiry': createConfig({ core: { shrinkRate: 40 } }),
+    'very high density': createConfig({
+      core: { yellowWidth: 20, blueWidth: 20, shrinkRate: 2, maxSessionMs: 45_000 },
+      phases: [{ name: 'Dense', fromMs: 0, minTargets: 6, maxTargets: 12, maxCoverage: 0.8, spawnIntervalMs: [60, 120], patterns: { rapid: 1, choice: 1 } }],
+    }),
+    'frequent cooldowns': createConfig({ core: { missCooldownMs: 1500 } }),
+    'long expert session': createConfig({ core: { startTimeMs: 300_000 } }),
+  };
+  for (const [name, config] of Object.entries(extremes)) {
+    it(`stays valid and deterministic with ${name}`, () => {
+      for (let seed = 1; seed <= 12; seed++) {
+        const noisy = name === 'frequent cooldowns';
+        const { game, inputs } = botRound(config, seed, { noiseMs: noisy ? 150 : 20, boostChance: 0.5 });
+        expect(game.over).toBe(true);
+        auditSpawns(config, game);
+        expect(replay({ config, seed, inputs }).summary()).toEqual(game.summary());
+      }
+    });
+  }
 });

@@ -288,3 +288,9 @@ summary {
 #btn-hit {
   color: var(--yellow);
 }
+h1 small {
+  font-size: 13px;
+  vertical-align: super;
+  color: var(--yellow);
+  letter-spacing: 0.1em;
+}

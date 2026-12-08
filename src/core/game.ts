@@ -1,27 +1,40 @@
 /**
- * GameCore — the authoritative, deterministic game state.
+ * GameCore (V2) — the authoritative, deterministic game state.
  *
- * It is event-driven: state changes only when a timestamped input arrives or the
- * clock is advanced past the end of the round. Between events everything (needle
- * angle, target width, time remaining) is a pure function of time, so rendering
- * frame rate has no effect on outcomes. No rendering, audio or DOM code lives here.
+ * State changes only at discrete events, each processed at its exact timestamp:
+ *   - internal: a target expiring, a scheduled spawn opportunity, the round ending
+ *   - external: a timestamped press or boost change
+ * Between events the needle angle, every target's width and the time remaining are
+ * pure functions of time, so rendering frame rate cannot affect outcomes.
+ *
+ * Ordering when events share a timestamp:
+ *   1. Round end (a press at exactly the end time does not count)
+ *   2. Target expiry (a target cannot be hit at the instant it expires)
+ *   3. Spawn opportunity
+ *   4. Player inputs, in arrival order
+ * An input stamped earlier than the core's current time is treated as happening now.
  *
  * Time is milliseconds of elapsed gameplay, starting at 0.
  */
-import type { Direction } from './angles';
-import type { GameConfig } from './config';
-import { grade, resolvePress, type Grade, type Target } from './hitDetection';
+import { signedDelta, type Direction } from './angles';
+import { phaseIndexAt, type GameConfig, type PhaseConfig } from './config';
+import { IntelligentDirector, type DecisionRecord, type DeferReason, type TargetDirector } from './director';
 import { needleAngle, needleSpeed, rebase, type NeedleState } from './needle';
-import { BasicDirector, type TargetDirector } from './targetDirector';
+import { initialWidthOf, lifetimeMs, widthAt, type Target } from './targets';
+
+export type Grade = 'good' | 'great' | 'perfect';
 
 export type GameEvent =
-  | { kind: 'spawn'; t: number; target: Target }
+  | { kind: 'spawn'; t: number; target: Target; decision: DecisionRecord | null }
+  | { kind: 'defer'; t: number; reason: DeferReason }
+  | { kind: 'expire'; t: number; target: Target }
+  | { kind: 'phase'; t: number; index: number; name: string }
   | {
       kind: 'hit';
       t: number;
       target: Target;
       angle: number;
-      angularError: number; // deg; negative = early, positive = late
+      angularError: number; // deg along travel; negative = early, positive = late
       timingErrorMs: number;
       normalizedError: number;
       grade: Grade;
@@ -29,21 +42,30 @@ export type GameEvent =
       timeAwardedMs: number;
       combo: number;
       boosted: boolean;
-      width: number;
+      width: number; // target width at the hit
+      ageMs: number; // target age at the hit
+      population: number; // active targets at the moment of the press
+      score: number;
+      remainingMs: number;
+      phase: number;
     }
   | {
       kind: 'miss';
       t: number;
       angle: number;
-      nearestTargetId: number | null;
-      angularError: number | null;
+      /** The target the press was probably meant for, or null when none or several were plausible. */
+      intendedTargetId: number | null;
+      plausibleTargetIds: number[];
+      angularError: number | null; // relative to the nearest target
       normalizedError: number | null;
       cooldownUntil: number;
       boosted: boolean;
-      width: number;
+      population: number;
+      remainingMs: number;
+      phase: number;
     }
   | { kind: 'blocked'; t: number } // press during cooldown: ignored, never queued
-  | { kind: 'boost'; t: number; on: boolean }
+  | { kind: 'boost'; t: number; on: boolean; angle: number }
   | { kind: 'gameover'; t: number };
 
 export interface Stats {
@@ -57,54 +79,69 @@ export interface Stats {
   good: number;
   longestStreak: number;
   timeGainedMs: number;
+  normalHits: number;
+  normalMisses: number;
   boostedHits: number;
   boostedMisses: number;
+  spawnedYellow: number;
+  spawnedBlue: number;
+  expiredYellow: number;
+  expiredBlue: number;
+  deferrals: number;
+  maxPopulation: number;
+  populationMsSum: number; // integral of population over time
+  boostMs: number;
   sumAbsTimingErrorMs: number;
   sumSignedTimingErrorMs: number;
+  sumSqTimingErrorMs: number;
 }
 
 export interface Summary extends Stats {
   score: number;
   durationMs: number;
   accuracy: number; // hits / (hits + misses)
+  normalAccuracy: number;
+  boostedAccuracy: number;
   meanAbsTimingErrorMs: number;
   meanSignedTimingErrorMs: number; // negative = tends early
+  timingStdDevMs: number;
   pointsPerSecond: number;
+  hitsPerSecond: number;
+  averagePopulation: number;
+  timeRecoveryRatio: number; // time awarded / time elapsed
   seed: number;
   configVersion: string;
 }
+
+const ratio = (a: number, b: number) => (b ? a / b : 0);
 
 export class GameCore {
   readonly config: GameConfig;
   readonly seed: number;
   readonly log: GameEvent[] = [];
+  /** Every target ever created, including finished ones. */
+  readonly allTargets: Target[] = [];
 
   private needle: NeedleState;
-  private _targets: Target[] = [];
+  private active: Target[] = [];
   private nextTargetId = 1;
   private _score = 0;
   private _combo = 0;
   private endTime: number;
   private _cooldownUntil = 0;
   private lastPressTime = -Infinity;
-  private lastEventTime = 0;
+  private _now = 0;
   private _over = false;
+  private nextSpawnTime = 0;
+  private phaseIndex = -1;
+  private populationSince = 0;
+  private boostSince: number | null = null;
   private readonly director: TargetDirector;
   private readonly stats: Stats = {
-    hits: 0,
-    yellowHits: 0,
-    blueHits: 0,
-    misses: 0,
-    blockedPresses: 0,
-    perfect: 0,
-    great: 0,
-    good: 0,
-    longestStreak: 0,
-    timeGainedMs: 0,
-    boostedHits: 0,
-    boostedMisses: 0,
-    sumAbsTimingErrorMs: 0,
-    sumSignedTimingErrorMs: 0,
+    hits: 0, yellowHits: 0, blueHits: 0, misses: 0, blockedPresses: 0, perfect: 0, great: 0, good: 0,
+    longestStreak: 0, timeGainedMs: 0, normalHits: 0, normalMisses: 0, boostedHits: 0, boostedMisses: 0,
+    spawnedYellow: 0, spawnedBlue: 0, expiredYellow: 0, expiredBlue: 0, deferrals: 0, maxPopulation: 0,
+    populationMsSum: 0, boostMs: 0, sumAbsTimingErrorMs: 0, sumSignedTimingErrorMs: 0, sumSqTimingErrorMs: 0,
   };
 
   /** `config` must be a snapshot from createConfig(); it is frozen and cannot change during the round. */
@@ -112,20 +149,19 @@ export class GameCore {
     if (!Object.isFrozen(config)) throw new Error('GameCore requires a frozen config snapshot (use createConfig)');
     this.config = config;
     this.seed = seed >>> 0;
-    this.director = director ?? new BasicDirector(this.seed);
+    this.director = director ?? new IntelligentDirector(this.seed);
     this.needle = { angle0: 0, t0: 0, dir: 1, boosted: false };
     this.endTime = config.core.startTimeMs;
-    this.spawn(0);
+    this.run(0, []); // the first spawn opportunity is at t = 0
   }
 
-  // ---- Pure queries (safe to call every frame at any time) ----
+  // ---- Pure queries (safe to call every frame; t should be >= now) ----
 
   angleAt(t: number): number {
     return needleAngle(this.needle, this.clampToEnd(t), this.config.core);
   }
-  widthAt(t: number): number {
-    const c = this.config.core;
-    return Math.max(c.minWidth, c.initialWidth - (this.clampToEnd(t) / 1000) * c.shrinkRate);
+  widthOf(target: Target, t: number): number {
+    return widthAt(target, this.clampToEnd(t));
   }
   remainingAt(t: number): number {
     return Math.max(0, this.endTime - t);
@@ -133,8 +169,12 @@ export class GameCore {
   cooldownRemainingAt(t: number): number {
     return Math.max(0, this._cooldownUntil - t);
   }
+  /** Active targets, oldest first. */
   get targets(): readonly Target[] {
-    return this._targets;
+    return this.active;
+  }
+  get now(): number {
+    return this._now;
   }
   get score(): number {
     return this._score;
@@ -157,14 +197,23 @@ export class GameCore {
   get endsAt(): number {
     return this.endTime;
   }
+  get phase(): PhaseConfig {
+    return this.config.phases[Math.max(0, this.phaseIndex)];
+  }
+  get nextSpawnAt(): number {
+    return this.nextSpawnTime;
+  }
+  get targetDirector(): TargetDirector {
+    return this.director;
+  }
 
   // ---- Inputs ----
 
   /** Primary input at timestamp t. */
   press(t: number): GameEvent[] {
     const out: GameEvent[] = [];
-    if (!this.accept(t, out)) return out;
-    t = Math.max(t, this.lastEventTime);
+    if (!this.run(t, out)) return out;
+    t = this._now;
     if (t - this.lastPressTime < this.config.input.debounceMs) return out;
     this.lastPressTime = t;
 
@@ -175,101 +224,146 @@ export class GameCore {
 
     const { core, precision } = this.config;
     const angle = needleAngle(this.needle, t, core);
-    const width = this.widthAt(t);
+    const dir = this.needle.dir;
     const boosted = this.needle.boosted;
-    const { hit, nearest } = resolvePress(this._targets, angle, this.needle.dir, width);
-    this.lastEventTime = t;
+    const population = this.active.length;
 
-    if (!hit || !nearest) {
+    // Evaluate every active target at its own current width. Best = smallest normalized
+    // error, ties to the lowest id (the oldest target).
+    let best: { target: Target; width: number; angularError: number; normalizedError: number } | null = null;
+    const plausible: number[] = [];
+    for (const target of this.active) {
+      const width = widthAt(target, t);
+      if (width <= 0) continue;
+      const angularError = signedDelta(target.center, angle) * dir;
+      const normalizedError = Math.abs(angularError) / (width / 2);
+      if (normalizedError <= 3) plausible.push(target.id);
+      if (!best || normalizedError < best.normalizedError) best = { target, width, angularError, normalizedError };
+    }
+
+    if (!best || best.normalizedError > 1) {
       this._combo = 0;
       this._cooldownUntil = t + core.missCooldownMs;
       this.stats.misses++;
       if (boosted) this.stats.boostedMisses++;
+      else this.stats.normalMisses++;
       return this.emit(out, {
         kind: 'miss',
         t,
         angle,
-        nearestTargetId: nearest?.target.id ?? null,
-        angularError: nearest?.angularError ?? null,
-        normalizedError: nearest?.normalizedError ?? null,
+        intendedTargetId: plausible.length === 1 ? plausible[0] : null,
+        plausibleTargetIds: plausible,
+        angularError: best?.angularError ?? null,
+        normalizedError: best?.normalizedError ?? null,
         cooldownUntil: this._cooldownUntil,
         boosted,
-        width,
+        population,
+        remainingMs: this.endTime - t,
+        phase: this.phaseIndex,
       });
     }
 
-    const target = nearest.target;
-    const g = grade(nearest.normalizedError, precision);
-    const bonus = !precision.enabled ? 0 : g === 'perfect' ? precision.perfectBonus : g === 'great' ? precision.greatBonus : 0;
-    const points = (target.type === 'blue' ? core.bluePoints : core.yellowPoints) + bonus;
-    const timeAwardedMs = target.type === 'blue' ? core.blueTimeMs : 0;
-    const timingErrorMs = (nearest.angularError / needleSpeed(this.needle, core)) * 1000;
+    const { target } = best;
+    const grade: Grade = !precision.enabled
+      ? 'good'
+      : best.normalizedError <= precision.perfectThreshold
+        ? 'perfect'
+        : best.normalizedError <= precision.greatThreshold
+          ? 'great'
+          : 'good';
+    const bonus = grade === 'perfect' ? precision.perfectBonus : grade === 'great' ? precision.greatBonus : 0;
+    const points = (target.type === 'blue' ? core.bluePoints : core.yellowPoints) + (precision.enabled ? bonus : 0);
+    let timeAwardedMs = 0;
+    if (target.type === 'blue') {
+      const extended = this.endTime + core.blueTimeMs;
+      let capped = core.maxRemainingMs > 0 ? Math.min(extended, t + core.maxRemainingMs) : extended;
+      if (core.maxSessionMs > 0) capped = Math.min(capped, core.maxSessionMs);
+      timeAwardedMs = Math.max(0, capped - this.endTime);
+    }
+    const timingErrorMs = (best.angularError / needleSpeed(this.needle, core)) * 1000;
 
     this._score += points;
     this.endTime += timeAwardedMs;
     this._combo++;
-    this._targets = this._targets.filter((x) => x.id !== target.id);
-    this.needle = rebase(this.needle, t, core, { dir: this.needle.dir === 1 ? -1 : 1 });
+    this.retire(target, 'hit', t);
+    this.needle = rebase(this.needle, t, core, { dir: dir === 1 ? -1 : 1 });
 
     const s = this.stats;
     s.hits++;
     if (target.type === 'blue') s.blueHits++;
     else s.yellowHits++;
-    s[g]++;
+    if (boosted) s.boostedHits++;
+    else s.normalHits++;
+    s[grade]++;
     s.longestStreak = Math.max(s.longestStreak, this._combo);
     s.timeGainedMs += timeAwardedMs;
-    if (boosted) s.boostedHits++;
     s.sumAbsTimingErrorMs += Math.abs(timingErrorMs);
     s.sumSignedTimingErrorMs += timingErrorMs;
+    s.sumSqTimingErrorMs += timingErrorMs * timingErrorMs;
 
     this.emit(out, {
       kind: 'hit',
       t,
       target,
       angle,
-      angularError: nearest.angularError,
+      angularError: best.angularError,
       timingErrorMs,
-      normalizedError: nearest.normalizedError,
-      grade: g,
+      normalizedError: best.normalizedError,
+      grade,
       points,
       timeAwardedMs,
       combo: this._combo,
       boosted,
-      width,
+      width: best.width,
+      ageMs: t - target.spawnTime,
+      population,
+      score: this._score,
+      remainingMs: this.endTime - t,
+      phase: this.phaseIndex,
     });
-    this.spawn(t, out);
+    this.refillIfLow(t);
     return out;
   }
 
   /** Secondary input: boost held (on) or released (off) at timestamp t. */
   setBoost(on: boolean, t: number): GameEvent[] {
     const out: GameEvent[] = [];
-    if (!this.accept(t, out) || on === this.needle.boosted) return out;
-    t = Math.max(t, this.lastEventTime);
-    this.lastEventTime = t;
+    if (!this.run(t, out) || on === this.needle.boosted) return out;
+    t = this._now;
+    if (on) this.boostSince = t;
+    else this.closeBoost(t);
     this.needle = rebase(this.needle, t, this.config.core, { boosted: on });
-    return this.emit(out, { kind: 'boost', t, on });
+    return this.emit(out, { kind: 'boost', t, on, angle: this.needle.angle0 });
   }
 
-  /** Advance the clock; ends the round once time has run out. */
+  /** Advance the clock, processing expiries, spawns and the end of the round. */
   advanceTo(t: number): GameEvent[] {
     const out: GameEvent[] = [];
-    this.accept(t, out);
+    this.run(t, out);
     return out;
   }
 
   summary(): Summary {
     const s = this.stats;
-    const attempts = s.hits + s.misses;
-    const durationMs = this._over ? this.endTime : this.lastEventTime;
+    const durationMs = this._now;
+    const seconds = durationMs / 1000;
+    const mean = ratio(s.sumSignedTimingErrorMs, s.hits);
     return {
       ...s,
+      populationMsSum: s.populationMsSum + this.active.length * (this._now - this.populationSince),
+      boostMs: s.boostMs + (this.boostSince !== null ? this._now - this.boostSince : 0),
       score: this._score,
       durationMs,
-      accuracy: attempts ? s.hits / attempts : 0,
-      meanAbsTimingErrorMs: s.hits ? s.sumAbsTimingErrorMs / s.hits : 0,
-      meanSignedTimingErrorMs: s.hits ? s.sumSignedTimingErrorMs / s.hits : 0,
-      pointsPerSecond: durationMs ? this._score / (durationMs / 1000) : 0,
+      accuracy: ratio(s.hits, s.hits + s.misses),
+      normalAccuracy: ratio(s.normalHits, s.normalHits + s.normalMisses),
+      boostedAccuracy: ratio(s.boostedHits, s.boostedHits + s.boostedMisses),
+      meanAbsTimingErrorMs: ratio(s.sumAbsTimingErrorMs, s.hits),
+      meanSignedTimingErrorMs: mean,
+      timingStdDevMs: Math.sqrt(Math.max(0, ratio(s.sumSqTimingErrorMs, s.hits) - mean * mean)),
+      pointsPerSecond: ratio(this._score, seconds),
+      hitsPerSecond: ratio(s.hits, seconds),
+      averagePopulation: ratio(s.populationMsSum + this.active.length * (this._now - this.populationSince), durationMs),
+      timeRecoveryRatio: ratio(s.timeGainedMs, durationMs),
       seed: this.seed,
       configVersion: this.config.version,
     };
@@ -277,39 +371,132 @@ export class GameCore {
 
   // ---- Internals ----
 
-  /** False when the round is over (ending it first if t is past the end). Nothing can score after that. */
-  private accept(t: number, out: GameEvent[]): boolean {
+  /**
+   * Process every internal event up to time t, in timestamp order, then set now = t.
+   * Returns false when the round is over (ending it if t has reached the end time).
+   */
+  private run(t: number, out: GameEvent[]): boolean {
     if (this._over) return false;
+    t = Math.max(t, this._now);
+    for (;;) {
+      let expiring: Target | null = null;
+      for (const target of this.active) {
+        if (!expiring || target.expireTime < expiring.expireTime) expiring = target;
+      }
+      const expireAt = expiring ? expiring.expireTime : Infinity;
+      const next = Math.min(expireAt, this.nextSpawnTime);
+      if (next > t || next >= this.endTime) break;
+      this._now = next;
+      if (expireAt <= this.nextSpawnTime) {
+        this.retire(expiring!, 'expired', next);
+        if (expiring!.type === 'blue') this.stats.expiredBlue++;
+        else this.stats.expiredYellow++;
+        this.emit(out, { kind: 'expire', t: next, target: expiring! });
+        this.refillIfLow(next);
+      } else {
+        this.spawnOpportunity(next, out);
+      }
+    }
     if (t >= this.endTime) {
+      const end = this.endTime;
+      this._now = end;
       this._over = true;
-      // Freeze the needle where it was when time ran out.
-      this.needle = rebase(this.needle, this.endTime, this.config.core, {});
-      this.lastEventTime = this.endTime;
-      this.emit(out, { kind: 'gameover', t: this.endTime });
+      this.needle = rebase(this.needle, end, this.config.core, {}); // freeze where time ran out
+      this.closeBoost(end);
+      for (const target of [...this.active]) this.retire(target, 'gameover', end);
+      this.emit(out, { kind: 'gameover', t: end });
       return false;
     }
+    this._now = t;
     return true;
+  }
+
+  private spawnOpportunity(t: number, out: GameEvent[]): void {
+    const g = this.config.generation;
+    const index = phaseIndexAt(this.config, t);
+    if (index !== this.phaseIndex) {
+      this.phaseIndex = index;
+      this.emit(out, { kind: 'phase', t, index, name: this.config.phases[index].name });
+    }
+    const decision = this.director.decide({
+      t,
+      needleAngle: needleAngle(this.needle, t, this.config.core),
+      dir: this.needle.dir,
+      remainingMs: this.endTime - t,
+      targets: this.active.map((x) => ({
+        id: x.id,
+        type: x.type,
+        center: x.center,
+        width: widthAt(x, t),
+        spawnTime: x.spawnTime,
+        initialWidth: x.initialWidth,
+        shrinkRate: x.shrinkRate,
+        expireTime: x.expireTime,
+      })),
+      phaseIndex: index,
+      phase: this.config.phases[index],
+      config: this.config,
+    });
+    if (decision.kind === 'defer') {
+      this.stats.deferrals++;
+      this.nextSpawnTime = t + Math.max(g.minSpawnGapMs, decision.retryMs);
+      this.emit(out, { kind: 'defer', t, reason: decision.reason });
+      return;
+    }
+    const { core } = this.config;
+    const initialWidth = initialWidthOf(decision.spec.type, core);
+    this.accumulatePopulation(t);
+    const target: Target = {
+      id: this.nextTargetId++,
+      type: decision.spec.type,
+      center: decision.spec.center,
+      spawnTime: t,
+      initialWidth,
+      shrinkRate: core.shrinkRate,
+      expireTime: t + lifetimeMs(initialWidth, core),
+      pattern: decision.spec.pattern,
+      phase: index,
+      needleAngleAtSpawn: needleAngle(this.needle, t, core),
+      state: 'active',
+      endTime: null,
+    };
+    this.active.push(target);
+    this.allTargets.push(target);
+    if (target.type === 'blue') this.stats.spawnedBlue++;
+    else this.stats.spawnedYellow++;
+    this.stats.maxPopulation = Math.max(this.stats.maxPopulation, this.active.length);
+    this.nextSpawnTime = t + Math.max(g.minSpawnGapMs, decision.nextDelayMs);
+    this.emit(out, { kind: 'spawn', t, target, decision: decision.record });
+    this.refillIfLow(t);
+  }
+
+  private retire(target: Target, state: 'hit' | 'expired' | 'gameover', t: number): void {
+    this.accumulatePopulation(t);
+    target.state = state;
+    target.endTime = t;
+    this.active = this.active.filter((x) => x !== target);
+  }
+
+  /** Scheduler trigger: when the dial is emptier than the phase wants, bring the next spawn forward. */
+  private refillIfLow(t: number): void {
+    const phase = this.config.phases[Math.max(0, this.phaseIndex)];
+    if (this.active.length < phase.minTargets) {
+      this.nextSpawnTime = Math.min(this.nextSpawnTime, t + Math.max(this.config.generation.minSpawnGapMs, this.config.generation.refillDelayMs));
+    }
+  }
+
+  private accumulatePopulation(t: number): void {
+    this.stats.populationMsSum += this.active.length * (t - this.populationSince);
+    this.populationSince = t;
+  }
+
+  private closeBoost(t: number): void {
+    if (this.boostSince !== null) this.stats.boostMs += t - this.boostSince;
+    this.boostSince = null;
   }
 
   private clampToEnd(t: number): number {
     return this._over ? Math.min(t, this.endTime) : t;
-  }
-
-  private spawn(t: number, out: GameEvent[] = []): void {
-    const specs = this.director.requestTargets({
-      t,
-      needleAngle: needleAngle(this.needle, t, this.config.core),
-      dir: this.needle.dir,
-      width: this.widthAt(t),
-      remainingMs: this.remainingAt(t),
-      targets: this._targets,
-      config: this.config,
-    });
-    for (const spec of specs) {
-      const target: Target = Object.freeze({ id: this.nextTargetId++, spawnTime: t, ...spec });
-      this._targets.push(target);
-      this.emit(out, { kind: 'spawn', t, target });
-    }
   }
 
   private emit(out: GameEvent[], e: GameEvent): GameEvent[] {

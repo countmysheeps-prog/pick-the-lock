@@ -1,132 +1,206 @@
-# Pick the Lock — Architecture and Implementation Plan (V1)
+# Pick the Lock V2 — Architecture and Implementation Plan
 
-Development philosophy: **fixed rules, intelligent challenges, controlled randomness, genuine mastery, exceptional game feel.**
+**Fixed physics. Independent target lifecycles. Evolving playfield. Intelligent opportunities. Genuine skill.**
 
-## 1. Technical environment
+V1 is parked on the `v1` branch. V2 lives on `v2`.
 
-The repository started empty, so the stack was chosen for this project:
+## 1. Where V2 stands
 
-| Choice | Why |
+| Milestone | Status |
 | --- | --- |
-| TypeScript, no game engine | The game is one dial. An engine would add weight and put a frame loop between the input and the rules. |
-| Canvas 2D rendering | Enough for arcs, a needle and particles at any refresh rate. |
-| Vite | Dev server and a single self-contained `dist/index.html` build. |
-| Vitest | Unit and integration tests run headless in Node against the real rules. |
+| 1. Deterministic core gameplay | Done |
+| 2. Independent target ecosystem | Done |
+| 3. Intelligent procedural generation | Done |
+| 4. Dynamic pacing and density | Partly: time-based phase table with population and coverage ceilings. No pacing state machine, smoothing or hysteresis yet. |
+| 5. Prediction and telemetry | Partly: exact single-step reachability, a full event log, session statistics, a debug overlay. No multi-step lookahead, skill estimator or telemetry export yet. |
+| 6. Simulation and balancing | Not started, apart from a small bot script (`npm run sim`). |
+| 7. Premium game feel | Not started beyond the V1 feedback layer. |
 
-The game core (`src/core`) has no browser dependencies. The same code runs in the browser, in tests, and later in the headless simulator, so a simulation can never drift from the real rules.
+## 2. What changed from V1
 
-## 2. Module map
-
-| Spec module | Location | Status |
+| Area | V1 code | V2 |
 | --- | --- | --- |
-| GameConfiguration | `src/core/config.ts` | Done (M1) |
-| GameCore, TimeManager, ScoringEngine | `src/core/game.ts` | Done (M1). Time and scoring are a few lines each; they stay inside GameCore until they grow. |
-| NeedleController | `src/core/needle.ts` | Done (M1) |
-| HitDetectionEngine | `src/core/hitDetection.ts` | Done (M1) |
-| TargetDirector | `src/core/targetDirector.ts` | Interface + `BasicDirector` (M1). Candidate scoring arrives in M2. |
-| ReplayEngine | `src/core/replay.ts` | Done (M1) |
-| Seeded random streams | `src/core/rng.ts` | Done (M1) |
-| InputEngine | `src/ui/main.ts` (timestamps) + debounce and cooldown in GameCore | Done (M1) |
-| FeedbackController | `src/ui/render.ts`, `src/ui/audio.ts` | Basic (M1), polish in M6 |
-| DebugDashboard | `` ` `` key overlay in `src/ui/main.ts` | Minimal (M1), grows with each milestone |
-| PatternGenerator | — | M2 |
-| PacingDirector | — | M3 |
-| TelemetryEngine, PlayerSkillEstimator | — | M4. The event log in GameCore already carries the raw data. |
-| SimulationEngine | — | M5 |
+| Shrinking | One global width from elapsed game time | Each target shrinks from its own birth |
+| Expiry | None | Each target is removed when its width reaches the expiry width; this is its own event, never a miss |
+| Spawning | Only after a hit | Independent scheduler: timed intervals, refill when the dial is too empty, deferral when no valid spot exists |
+| Game state changes | Only on player input | Also on expiry and spawn events, each at its exact timestamp |
+| Target placement | Rejection sampling | Free-space analysis, candidates, hard rules, weighted scoring, softmax selection |
+| Difficulty | Global shrink | Growing population and coverage ceilings by phase |
+| Precision bonus points | +2 / +5 | Grades kept for feedback and statistics; bonus points default to 0 (no extra scoring rules without approval) |
 
-Dependency rule: `src/ui` imports `src/core`; `src/core` never imports `src/ui`.
+The V1 `BasicDirector` and global-width code were removed; needle, angle maths, random streams and replay carried over.
 
-## 3. The core design decision: event-driven, analytical time
+## 3. Technical environment
 
-The game state changes only when a **timestamped input** arrives or the round ends. Between events, everything is a pure function of time:
+TypeScript, Canvas 2D, Vite (single-file build), Vitest. No game engine: one dial does not need one, and an engine's frame loop would sit between the input and the rules.
+
+`src/core` has no browser code. The browser, the tests and the bot script all run the same rules.
+
+## 4. Module map
+
+| Spec module | Location |
+| --- | --- |
+| GameConfiguration | `src/core/config.ts` |
+| GameCore, GameClock, SpawnScheduler, ScoringEngine, TimeEconomyManager | `src/core/game.ts` (each is a few lines; they share one event loop and stay together until they outgrow it) |
+| NeedleController | `src/core/needle.ts` |
+| TargetLifecycleManager | `src/core/targets.ts` + lifecycle handling in `game.ts` |
+| HitDetectionEngine | `press()` in `src/core/game.ts`, geometry in `src/core/angles.ts` |
+| Spatial occupancy / DensityController metrics | `src/core/occupancy.ts` |
+| PredictiveLookaheadEngine (single step) | `src/core/lookahead.ts` |
+| IntelligentTargetDirector, PatternGenerator | `src/core/director.ts` |
+| PacingDirector | Phase table in config (state machine pending, M4) |
+| ReplayEngine | `src/core/replay.ts` |
+| Random streams | `src/core/rng.ts` |
+| InputEngine | `src/ui/main.ts` (timestamps) + debounce and cooldown in GameCore |
+| FeedbackController | `src/ui/render.ts`, `src/ui/audio.ts` |
+| Debug dashboard | `` ` `` key overlay in `src/ui/main.ts` |
+| TelemetryEngine, PlayerSkillEstimator, SimulationEngine | Pending (M5, M6). `GameCore.log` and `allTargets` already hold the raw data. |
+
+## 5. The event model
+
+State changes only at discrete events, each processed at its exact timestamp:
+
+- **Internal:** a target expiring, a spawn opportunity, the round ending.
+- **External:** a press, or boost on/off.
+
+Between events, the needle angle, every target's width and the time remaining are closed-form functions of time. Calling `advanceTo(t)` processes all internal events up to `t` in order, so it makes no difference whether frames arrive at 30 FPS, 120 FPS or after a half-second stall.
+
+**Ordering when events share a timestamp:**
+
+1. Round end. A press at exactly the end time does not count.
+2. Target expiry. A target cannot be hit at the instant it expires.
+3. Spawn opportunity.
+4. Player inputs, in arrival order.
+
+An input stamped earlier than the core's clock is treated as happening at the clock time, and the recording stores that effective time. A round is fully described by `{config, seed, inputs}`.
+
+- **Complexity:** each event is O(targets); at most a dozen targets.
+- **Limitation:** input accuracy is bounded by the browser's event timestamps and hardware latency (`latencyOffsetMs` compensates).
+- **Tested by:** one recorded input list replayed at 30, 60, 120 FPS and with frame drops must give identical logs.
+- **Simpler alternative:** a fixed-timestep loop, rejected because it quantises inputs and expiry times.
+
+## 6. Mathematics
+
+Units: degrees, degrees per second, milliseconds. Angle 0 is the top of the dial, clockwise positive.
 
 ```
-angle(t)     = wrap360(angle0 + direction × speed × (t − t0))
-width(t)     = max(minWidth, initialWidth − t × shrinkRate)
-remaining(t) = endTime − t
+needle:    angle(t) = wrap360(angle0 + direction × speed × (t − t0))
+target:    width(t) = max(0, initialWidth − (t − spawnTime) × shrinkRate)
+           expireTime = spawnTime + (initialWidth − expireWidth) / shrinkRate
+hit test:  |shortestDelta(centre, needleAngle)| ≤ width(t) / 2      (edge inclusive)
+error:     angularError = shortestDelta(centre, needleAngle) × direction   (negative = early)
+           normalizedError = |angularError| / (width(t) / 2)
+time:      remaining(t) = startTime + timeAwarded − t
 ```
 
-A hit, a boost change or a reversal starts a new segment (`angle0`, `t0`) at the exact input timestamp, which keeps the angle continuous.
+**Reachability against shrinking edges.** With needle speed `v`, shrink rate `r`, travel distance to the centre `d` and current half-width `h`:
 
-- **Problem solved:** frame-rate dependence. A 12° target at 360°/s is crossed in 33 ms, about two frames at 60 FPS. Per-frame collision checks would miss or mis-time it.
-- **Why it fits:** needle motion is piecewise linear, so the exact position at any instant is one multiplication.
-- **Complexity:** O(1) per query, O(targets) per press (at most four targets).
-- **Limitations:** accuracy is bounded by the browser's input timestamp (`event.timeStamp`, typically sub-millisecond on desktop, coarser on some mobile browsers) and by hardware latency, which the `latencyOffsetMs` setting compensates for.
-- **Tested by:** the same recorded inputs replayed at 30, 60 and 120 FPS and with frame drops must give identical logs.
-- **Simpler alternative:** a fixed-timestep loop. It would still quantise inputs to the step size, so it was rejected.
+```
+entry after  (d − h) / (v − r/2)     the near edge retreats at r/2
+exit after   (d + h) / (v + r/2)     the far edge approaches at r/2
+window = exit − entry, cut short by expiry or the end of the round
+margin = expireTime − entryTime
+```
 
-Inputs are processed in arrival order. An input stamped slightly earlier than one already processed is clamped forward to that time, so state never runs backwards. A round is fully described by `{config, seed, inputs}` and replays exactly.
+This is exact and O(1). It is used for the director's hard rule and the debug overlay, with normal speed, boosted speed, and either direction.
 
-## 4. Mathematical conventions
+**When several targets are under the needle**, the smallest normalized error wins; ties go to the oldest target.
 
-- Units are degrees, degrees per second and milliseconds. Angle 0 is the top of the dial; positive is clockwise.
-- **Hit test:** `|shortestDelta(targetCentre, needleAngle)| ≤ width / 2`, edge inclusive.
-- **Angular error** is signed along the direction of travel: negative is early, positive is late. **Timing error** is `angularError / speed`.
-- **Normalized error** is `|angularError| / (width / 2)`: 0 centre, 1 edge, above 1 a miss.
-- **Hit window** is `width / speed`. With defaults: 222 ms normal and 111 ms boosted at the start, 67 ms and 33 ms at minimum width.
-- **Travel time** is `directedDistance / speed`, where directed distance is measured in the needle's current direction.
-- **Shrinking** depends on elapsed gameplay time only, so blue time bonuses never widen targets. All targets on the dial share the current width and shrink visibly and continuously; the drawn arc is always exactly the hit area.
-- **Several targets under the needle:** the smallest normalized error wins, then the lowest target id.
+**A miss with more than one plausible target** (within three half-widths) records all of them and leaves the intended target empty.
 
-## 5. Target generation in Milestone 1
+## 7. Target generation
 
-`BasicDirector` uses constrained rejection sampling: draw a travel distance, reject it if it breaks a hard rule, otherwise accept.
+At each spawn opportunity the director:
 
-Hard rules: the target is never under the needle, cannot be reached sooner than the preparation time even when boosting, and never overlaps another target. A soft rule avoids repeating nearly the same distance twice in a row. Target colour comes from a shuffle bag (one blue in every five by default), which guarantees a steady blue supply without streaks or droughts.
+1. Defers if the population or coverage ceiling of the current phase would be exceeded.
+2. Builds the free space: the dial minus every target (padded by half the new width plus a margin) minus a zone around the needle (preparation time at boosted speed ahead, a small clearance behind).
+3. Defers if there is no free space.
+4. Samples candidate centres uniformly from the free space.
+5. Rejects any candidate that a normal-speed player could not reach with a usable hit window before it expires or the round ends.
+6. Scores the rest:
+   `utility = pacing + variety + spread + strategic + boost − repetition − congestion`, each with a configurable weight.
+7. Picks one by softmax sampling, so better candidates are likelier but the best is not always chosen.
+8. Records the decision (pattern, preferred and actual distance, utility, rejections, predicted arrivals).
 
-- **Complexity:** O(attempts × targets), at most 24 × 4 per spawn.
-- **Limitation:** it has no notion of rhythm, patterns or pacing. That is the purpose of M2 and M3, which plug in behind the same `TargetDirector` interface.
-- **Tested by:** more than 5,000 spawns over 150 seeds checked against every rule.
+| Score | Meaning |
+| --- | --- |
+| pacing | Travel distance is close to what the current pattern wants |
+| variety | Far from recently used positions |
+| spread | Far from targets already on the dial |
+| strategic | Arrives at a clearly different moment from existing targets, creating a choice |
+| boost | Boosting would save meaningful time |
+| repetition | Same travel distance as the previous spawn |
+| congestion | Too many targets within 60° |
 
-## 6. Confirmed requirements versus proposals
+- **Complexity:** O(candidates × targets), about 24 × 5 per spawn.
+- **Limitations:** uniform sampling means a pattern's preferred distance is honoured only when that part of the dial is free; scores are heuristics that have not been tuned against people.
+- **Tested by:** every hard rule audited at every spawn over 200 bot sessions (more than 8,000 spawns) plus six extreme configurations.
+- **Simpler alternative:** V1's rejection sampling. It cannot express patterns, choices or density limits.
 
-**Confirmed and implemented in M1:** two fixed speeds, yellow and blue targets, direction reversal on every hit, continuous shrinking with a floor, miss cooldown with no input queueing, countdown timer, blue time extension, configurable values locked per round, timestamp-based hits, seeded randomness with separate streams, results screen.
+**Pattern families** bias the next few spawns: `rapid` (short hops), `sweep` (long travel), `pingpong` (placed behind the needle, so it is ahead after the next reversal), `mixed` (short, medium, long in turn) and `choice` (quick successive spawns far apart, so targets coexist). The expiration-based decision pattern needs no code: it arises whenever an old and a fresh target coexist.
 
-**Optional modules, on by default, each with a switch or weight in the config:**
+**Blue targets** come from a shuffle bag: one in every five. The director never looks at player performance.
 
-- Precision grading (GOOD / GREAT / PERFECT) with bonus points of 0 / 2 / 5.
-- Streak counter, with sound and visual feedback only. No score multiplier.
+## 8. Progression
 
-**Provisional decisions to confirm:**
+A fixed table keyed on elapsed time, identical for every player:
 
-1. Targets shrink while on the dial, rather than keeping the width they spawned with.
-2. One target on the dial at a time. The engine supports up to four; M3 uses that for strategic choices.
-3. A missed press is the only penalty. Letting the needle pass a target costs travel time and nothing else.
-4. Missed targets never expire.
-5. There is no cap on banked time. With the defaults a round stays finite: breaking even needs about 2.5 hits per second (one blue in five, 2 s each), and average travel allows about 2 per second even when boosting. Other settings can make rounds endless, so M5 simulation will check whether a cap is needed.
-6. Personal bests are stored per settings combination, in the browser only.
+| Phase | From | Targets (min–max) | Coverage ceiling | Spawn interval |
+| --- | --- | --- | --- | --- |
+| Introduction | 0 s | 1–2 | 25% | 1.1–1.5 s |
+| Establishment | 8 s | 1–3 | 35% | 0.8–1.3 s |
+| Developing | 20 s | 2–4 | 45% | 0.6–1.1 s |
+| Advanced | 40 s | 2–5 | 50% | 0.45–0.9 s |
 
-## 7. Provisional default values
+The population is not forced to these numbers. It emerges from spawn rate, lifetimes and how fast the player clears targets; the table only sets ceilings and a refill floor.
 
-Every value lives in `src/core/config.ts`. None has been tuned yet; M5 exists to tune them.
+## 9. First simulation numbers
+
+`npm run sim` (60 sessions per bot, default settings). The bots press near the middle of the window with Gaussian noise; they are far steadier than people, so treat the figures as relative.
+
+| Bot | Score | Round length | Longest | Accuracy | Hits/s | Time recovery | Avg targets | Expired |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Sloppy | 383 | 41.5 s | 48.0 s | 78% | 0.92 | 0.27 | 2.39 | 12% |
+| Average | 581 | 47.3 s | 54.0 s | 94% | 1.22 | 0.36 | 2.05 | 5% |
+| Sharp | 807 | 53.9 s | 61.5 s | 99% | 1.49 | 0.44 | 1.78 | 2% |
+| Near-perfect, always boosting | 1291 | 68.3 s | 76.5 s | 100% | 1.89 | 0.56 | 1.58 | 0% |
+
+Readings:
+
+- Skill separates clearly: the best bot scores about 3.4 times the weakest.
+- Time recovery stays well below 1, so rounds end even for a near-perfect player.
+- A denser configuration (12 targets, slow shrink) did produce an endless round in testing. `maxSessionMs` and `maxRemainingMs` exist as explicit, visible limits for that reason; both are off by default.
+- Strong players clear targets as fast as they appear, so the dial stays sparse for them. Whether that is desirable is a design question for M4.
+
+## 10. Confirmed requirements versus proposals
+
+**Confirmed and implemented:** two fixed speeds; yellow and blue targets; reversal on every hit; per-target shrinking and expiry; spawning independent of hits; miss cooldown with no queueing; countdown with blue extensions; immutable per-round configuration; timestamp-based hit evaluation; seeded, separated random streams; deterministic replay; expiry is not a miss.
+
+**Proposals made here, to confirm:**
+
+1. Phase table values (section 8) and all numbers in section 11.
+2. The seven scoring features and their weights.
+3. The five pattern families and their distance bands.
+4. Blue share of one in five by shuffle bag.
+5. Yellow and blue start at the same width.
+6. Hit grades (GOOD / GREAT / PERFECT) shown as feedback with no bonus points.
+7. Rear clearance: a new target may appear close behind the needle, because it only becomes reachable after a hit and reversal.
+
+## 11. Numbers that need human playtesting
 
 | Value | Default | Value | Default |
 | --- | --- | --- | --- |
 | Normal speed | 180°/s | Miss cooldown | 600 ms |
-| Boosted speed | 360°/s | Yellow points | 10 |
-| Starting time | 30 s | Blue points | 10 |
-| Initial width | 40° | Blue time bonus | 2 s |
-| Minimum width | 12° | Blue share | 1 in 5 |
-| Shrink rate | 0.5°/s | Spawn distance | 60°–300° |
-| Preparation time | 120 ms | Debounce | 20 ms |
+| Boosted speed | 360°/s | Yellow / blue points | 10 / 10 |
+| Starting time | 30 s | Blue time bonus | 1.5 s |
+| Target width | 40° | Preparation time | 150 ms |
+| Shrink rate | 6°/s (6.7 s lifetime) | Minimum arrival window | 60 ms |
+| Expiry width | 0° | Separation margin | 8° |
 
-## 8. Milestones and dependencies
+A fresh target gives a 222 ms window at normal speed and 111 ms boosted; a target with 2 s of life left gives 67 ms and 33 ms.
 
-```
-M1 Core prototype ──► M2 Target generation ──► M3 Pacing
-        │                      │
-        ├──► M4 Telemetry and skill model ──► M5 Simulation and balancing
-        └──► M6 Game feel (can start any time; final tuning after M5)
-```
+## 12. Testing
 
-- **M2** needs M1's director interface and random streams.
-- **M3** needs M2's pattern library to have something to schedule.
-- **M4** needs only M1's event log.
-- **M5** needs M4's metrics to report on, and M2/M3 to have patterns worth measuring.
-- **M6** polish is independent, but its difficulty-facing numbers wait for M5.
+`npm test` runs 47 tests: needle motion, independent lifecycles, expiry, scheduler behaviour and deferral, hit boundaries, cooldown, simultaneous-event ordering, time economy and limits, frozen configuration, occupancy maths, reachability maths checked against the real shrinking edges, stream independence, replay and frame-rate determinism, a 200-session generation audit, and six extreme-configuration stress runs.
 
-## 9. Testing
-
-`npm test` runs 24 tests covering the critical cases in the specification: angle wrapping, constant speeds, boost continuity, single reversal per hit, cooldown and blocked inputs, constant shrink with a floor, blue rewards, boundary hits, deterministic multi-target resolution, game over, frozen configuration, stream independence, replay determinism, frame-rate independence and placement constraints.
-
-Not yet automated: the browser input path (checked by a scripted browser round during development, not part of `npm test`) and audio.
+Not covered by `npm test`: the browser input path and rendering (checked with a scripted browser round during development) and audio.

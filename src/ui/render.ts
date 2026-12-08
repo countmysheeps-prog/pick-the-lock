@@ -41,6 +41,7 @@ interface Ghost {
   width: number;
   color: string;
   born: number;
+  expired: boolean;
 }
 
 export interface Frame {
@@ -130,7 +131,7 @@ export class Renderer {
             size: this.rng.range(2, 4.5),
           });
         }
-        this.ghosts.push({ center: e.target.center, width: e.width, color, born: now });
+        this.ghosts.push({ center: e.target.center, width: e.width, color, born: now, expired: false });
         const [px, py] = this.point(e.target.center, this.R + this.thick + 26);
         const label = e.grade === 'good' ? `+${e.points}` : `+${e.points} ${e.grade.toUpperCase()}`;
         this.popups.push({ text: label, x: px, y: py, born: now, color: e.grade === 'perfect' ? '#ffffff' : color, size: e.grade === 'perfect' ? 20 : 16 });
@@ -141,6 +142,10 @@ export class Renderer {
         this.pulseAt = now;
         this.pulseColor = color;
         this.comboBumpAt = now;
+        this.spawnedAt.delete(e.target.id);
+      } else if (e.kind === 'expire') {
+        // Quiet grey fade: visibly different from a hit, with no celebration.
+        this.ghosts.push({ center: e.target.center, width: 4, color: '#5b6577', born: now, expired: true });
         this.spawnedAt.delete(e.target.id);
       } else if (e.kind === 'miss') {
         this.missAt = now;
@@ -202,22 +207,24 @@ export class Renderer {
 
     const game = f.game;
     if (game) {
-      const width = game.widthAt(f.t);
       // Fading outlines of targets just hit
       this.ghosts = this.ghosts.filter((g) => now - g.born < 260);
       for (const g of this.ghosts) {
         const k = (now - g.born) / 260;
         ctx.globalAlpha = (1 - k) * 0.7;
-        this.arc(g.center, g.width, R, thick * (1 + k * 1.2), g.color, 0);
+        this.arc(g.center, g.width, R, g.expired ? thick * (1 - k) : thick * (1 + k * 1.2), g.color, 0);
       }
       ctx.globalAlpha = 1;
       // Targets: the drawn arc is exactly the hit area.
       for (const t of game.targets) {
+        const width = game.widthOf(t, f.t);
+        if (width <= 0) continue;
         const appear = Math.min(1, (now - (this.spawnedAt.get(t.id) ?? -1e9)) / 140);
         const color = t.type === 'blue' ? COL.blue : COL.yellow;
         ctx.globalAlpha = 0.35 + 0.65 * appear;
         this.arc(t.center, width, R, thick * (1.5 - 0.5 * appear), color, 18);
         ctx.globalAlpha = 1;
+        if (width < 6) continue; // too thin for a centre notch
         // Centre notch
         const [n1x, n1y] = this.point(t.center, R - thick * 0.5);
         const [n2x, n2y] = this.point(t.center, R + thick * 0.5);

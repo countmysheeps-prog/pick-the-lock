@@ -3,10 +3,10 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
-    <title>Pick the Lock</title>
+    <title>Pick the Lock V2</title>
     <meta
       name="claude:search"
-      content="Pick the Lock is a skill-based arcade timing game. A needle sweeps around a circular dial; press to hit yellow and blue targets as it crosses them, hold boost to sweep faster, and beat the clock as the targets shrink. Dark dial with glowing targets, a results screen with accuracy and streak stats, and adjustable game settings."
+      content="Pick the Lock V2 is a skill-based arcade timing game. A needle sweeps around a circular dial while yellow and blue targets appear, shrink and vanish on their own; press to hit them as the needle crosses, hold boost to sweep faster, and beat the clock. Dark dial with glowing targets, a results screen with accuracy and streak stats, and adjustable game settings."
     />
     <link rel="stylesheet" href="/src/ui/style.css" />
   </head>
@@ -22,11 +22,12 @@
     <pre id="debug" hidden></pre>
 
     <section id="menu" class="panel">
-      <h1>Pick the Lock</h1>
+      <h1>Pick the Lock <small>V2</small></h1>
       <p class="lede">Stop the needle on a target. Every hit flips its direction.</p>
       <ul class="rules">
         <li><b class="y">Yellow</b> scores points</li>
         <li><b class="b">Blue</b> scores points and adds time</li>
+        <li>Targets shrink and vanish — reach them in time</li>
         <li>A miss locks your input briefly</li>
       </ul>
       <div class="keys">

@@ -1,4 +1,8 @@
-/** ReplayEngine — a round is fully described by its config, seed and timestamped inputs. */
+/**
+ * ReplayEngine — a round is fully described by its config, seed and timestamped inputs.
+ * Recorded timestamps are the effective ones (after clamping to the core clock), so a
+ * replay needs no frame timing to reproduce the round exactly.
+ */
 import type { GameConfig } from './config';
 import { createConfig } from './config';
 import { GameCore, type GameEvent } from './game';

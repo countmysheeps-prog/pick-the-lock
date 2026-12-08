@@ -4,7 +4,8 @@
  */
 import { createConfig, DEFAULT_CONFIG, GAME_VERSION, type CoreConfig, type GameConfig } from '../core/config';
 import { GameCore, type GameEvent, type Summary } from '../core/game';
-import { hitWindowMs } from '../core/hitDetection';
+import { arrival } from '../core/lookahead';
+import { coveredDegrees } from '../core/occupancy';
 import type { RecordedInput, Recording } from '../core/replay';
 import { randomSeed, stream } from '../core/rng';
 import { Sfx } from './audio';
@@ -38,8 +39,8 @@ const store = {
     }
   },
 };
-const SETTINGS_KEY = 'ptl.settings.v1';
-const bestKey = (c: GameConfig) => `ptl.best.v1:${JSON.stringify(c.core)}`;
+const SETTINGS_KEY = 'ptl.settings.v2';
+const bestKey = (c: GameConfig) => `ptl.best.v2:${JSON.stringify(c.core)}`;
 
 // ---------- Settings form ----------
 interface Field {
@@ -52,13 +53,14 @@ const FIELDS: Field[] = [
   { key: 'normalSpeed', label: 'Normal speed (°/s)', scale: 1, step: 10 },
   { key: 'boostedSpeed', label: 'Boosted speed (°/s)', scale: 1, step: 10 },
   { key: 'startTimeMs', label: 'Starting time (s)', scale: 1000, step: 1 },
-  { key: 'initialWidth', label: 'Initial target width (°)', scale: 1, step: 1 },
-  { key: 'minWidth', label: 'Minimum target width (°)', scale: 1, step: 1 },
-  { key: 'shrinkRate', label: 'Shrink rate (°/s)', scale: 1, step: 0.1 },
+  { key: 'yellowWidth', label: 'Yellow target width (°)', scale: 1, step: 1 },
+  { key: 'blueWidth', label: 'Blue target width (°)', scale: 1, step: 1 },
+  { key: 'shrinkRate', label: 'Target shrink rate (°/s)', scale: 1, step: 0.5 },
   { key: 'missCooldownMs', label: 'Miss cooldown (ms)', scale: 1, step: 50 },
   { key: 'yellowPoints', label: 'Yellow points', scale: 1, step: 1 },
   { key: 'bluePoints', label: 'Blue points', scale: 1, step: 1 },
   { key: 'blueTimeMs', label: 'Blue time bonus (s)', scale: 1000, step: 0.1 },
+  { key: 'maxSessionMs', label: 'Round length limit (s, 0 = none)', scale: 1000, step: 10 },
 ];
 const form = $<HTMLFormElement>('settings-form');
 const errorEl = $('settings-error');
@@ -158,6 +160,8 @@ function gameTime(stamp: number): number {
 
 function send(input: RecordedInput): void {
   if (!game || phase !== 'playing' || input.t < 0) return;
+  // Record the effective time (never before the core clock) so the replay is exact.
+  input = { ...input, t: Math.max(input.t, game.now) };
   recording!.inputs.push(input);
   const events =
     input.type === 'press' ? game.press(input.t) : game.setBoost(input.type === 'boostOn', input.t);
@@ -208,17 +212,20 @@ function showResults(s: Summary): void {
     previous === null ? '' : isBest ? `Previous best: ${previous}` : `Personal best: ${previous}`;
 
   const attempts = s.hits + s.misses;
+  const pct = (hits: number, misses: number) => (hits + misses ? `${Math.round((hits / (hits + misses)) * 100)}%` : '—');
   const rows: [string, string][] = [
     ['Hits', String(s.hits)],
     ['Accuracy', attempts ? `${Math.round(s.accuracy * 100)}%` : '—'],
     ['Yellow', String(s.yellowHits)],
     ['Blue', String(s.blueHits)],
+    ['Time played', `${(s.durationMs / 1000).toFixed(1)}s`],
+    ['Time gained', `+${(s.timeGainedMs / 1000).toFixed(1)}s`],
     ['Longest streak', String(s.longestStreak)],
     ['Perfect hits', game!.config.precision.enabled ? String(s.perfect) : '—'],
-    ['Time survived', `${(s.durationMs / 1000).toFixed(1)}s`],
-    ['Time gained', `+${(s.timeGainedMs / 1000).toFixed(1)}s`],
+    ['Normal-speed accuracy', pct(s.normalHits, s.normalMisses)],
+    ['Boosted accuracy', pct(s.boostedHits, s.boostedMisses)],
     ['Avg timing error', s.hits ? `${Math.round(s.meanAbsTimingErrorMs)} ms` : '—'],
-    ['Points / second', s.pointsPerSecond.toFixed(1)],
+    ['Targets expired', String(s.expiredYellow + s.expiredBlue)],
   ];
   const dl = $('r-stats');
   dl.innerHTML = '';
@@ -363,24 +370,38 @@ function drawDebug(t: number): void {
     return;
   }
   const c = game.config.core;
-  const width = game.widthAt(t);
+  const angle = game.angleAt(t);
+  const sum = game.summary();
   const last = [...game.log].reverse().find((e) => e.kind === 'hit' || e.kind === 'miss');
   const lastErr =
     last && last.kind === 'hit'
       ? `${last.timingErrorMs.toFixed(1)} ms (${last.grade})`
       : last && last.kind === 'miss' && last.angularError !== null
-        ? `miss by ${last.angularError.toFixed(1)}°`
+        ? `miss by ${last.angularError.toFixed(1)}°${last.intendedTargetId === null ? ' (intent unclear)' : ''}`
         : '—';
+  const lastSpawn = [...game.log].reverse().find((e) => e.kind === 'spawn');
+  const d = lastSpawn && lastSpawn.kind === 'spawn' ? lastSpawn.decision : null;
+  const defers: Record<string, number> = {};
+  for (const e of game.log) if (e.kind === 'defer') defers[e.reason] = (defers[e.reason] ?? 0) + 1;
+  const covered = coveredDegrees(game.targets.map((x) => ({ center: x.center, half: game!.widthOf(x, t) / 2 })));
+  const ms = (v: number) => (Number.isFinite(v) ? `${Math.round(v)}`.padStart(5) : '    —');
+  const rows = game.targets.map((x) => {
+    const n = arrival(x, angle, game!.direction, c.normalSpeed, t, game!.endsAt);
+    const b = arrival(x, angle, game!.direction, c.boostedSpeed, t, game!.endsAt);
+    return `#${String(x.id).padEnd(3)} ${x.type.padEnd(6)} w ${game!.widthOf(x, t).toFixed(1).padStart(4)}°  age ${ms(t - x.spawnTime)}  left ${ms(x.expireTime - t)}  arrive n ${ms(n.reachable ? n.entryTime - t : NaN)} / b ${ms(b.reachable ? b.entryTime - t : NaN)}  win ${ms(n.windowMs)}`;
+  });
   debugEl.textContent = [
     `v${GAME_VERSION}  config ${game.config.version}  seed ${game.seed}`,
-    `angle      ${game.angleAt(t).toFixed(1)}°`,
-    `velocity   ${game.direction * game.speed}°/s ${game.boosted ? '(boost)' : ''}`,
-    `width      ${width.toFixed(2)}°`,
-    `window     ${hitWindowMs(width, c.normalSpeed).toFixed(1)} ms normal / ${hitWindowMs(width, c.boostedSpeed).toFixed(1)} ms boosted`,
-    `remaining  ${(game.remainingAt(t) / 1000).toFixed(2)} s`,
-    `cooldown   ${game.cooldownRemainingAt(t).toFixed(0)} ms`,
-    `last input ${lastErr}`,
+    `needle     ${angle.toFixed(1)}°  ${game.direction * game.speed}°/s ${game.boosted ? '(boost)' : ''}  cooldown ${game.cooldownRemainingAt(t).toFixed(0)} ms`,
+    `time       ${(game.remainingAt(t) / 1000).toFixed(2)} s left  recovery ${sum.timeRecoveryRatio.toFixed(2)}`,
+    `phase      ${game.phase.name}  (max ${game.phase.maxTargets} targets, ${Math.round(game.phase.maxCoverage * 100)}% coverage)`,
+    `playfield  ${game.targets.length} active  coverage ${Math.round((covered / 360) * 100)}%  avg pop ${sum.averagePopulation.toFixed(2)}`,
+    `next spawn ${ms(game.nextSpawnAt - t)} ms  deferrals ${JSON.stringify(defers)}`,
+    d ? `last spawn ${d.pattern}#${d.patternStep}  wanted ${d.preferredDistance.toFixed(0)}° got ${d.travelDistance.toFixed(0)}°  utility ${d.utility.toFixed(2)} (best ${d.bestUtility.toFixed(2)})  ${d.rejected}/${d.candidates} rejected` : '',
+    `last input ${lastErr}   accuracy ${Math.round(sum.accuracy * 100)}%  boosted ${Math.round(sum.boostedAccuracy * 100)}%`,
     `inputs     ${recording?.inputs.length ?? 0} recorded`,
+    '',
+    ...rows,
   ].join('\n');
 }
 

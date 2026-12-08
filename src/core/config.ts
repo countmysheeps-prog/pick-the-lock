@@ -1,26 +1,31 @@
 /**
- * GameConfiguration — the single home for every tunable value.
+ * GameConfiguration (V2) — the single home for every tunable value.
  * Units: degrees, degrees/second, milliseconds.
- * A deep-frozen snapshot is taken when a round begins; nothing can change it mid-round.
+ * createConfig() returns a deep-frozen snapshot; nothing can change it during a round.
+ * Every number here is provisional until tested by simulation and human play.
  */
 
-export const CONFIG_VERSION = '1.0.0';
-export const GAME_VERSION = '0.1.0';
+export const CONFIG_VERSION = '2.0.0';
+export const GAME_VERSION = '0.2.0';
+export const GENERATOR_VERSION = 'director-2.0';
 
 export interface CoreConfig {
   normalSpeed: number; // deg/s
   boostedSpeed: number; // deg/s
   startTimeMs: number;
-  initialWidth: number; // deg
-  minWidth: number; // deg
-  shrinkRate: number; // deg per second of elapsed gameplay
+  yellowWidth: number; // deg, width of a fresh yellow target
+  blueWidth: number; // deg, width of a fresh blue target
+  shrinkRate: number; // deg per second of the target's own age
+  expireWidth: number; // a target is removed when its width reaches this
   missCooldownMs: number;
   yellowPoints: number;
   bluePoints: number;
   blueTimeMs: number;
+  maxRemainingMs: number; // visible cap on banked time; 0 = no cap
+  maxSessionMs: number; // hard limit on total round length; 0 = no limit
 }
 
-/** Optional module: grades a hit by how close it was to the target centre. */
+/** Optional module: grades a hit by closeness to the target centre. Bonuses default to 0 (statistics only). */
 export interface PrecisionConfig {
   enabled: boolean;
   perfectThreshold: number; // normalized error (0 = centre, 1 = edge)
@@ -29,21 +34,58 @@ export interface PrecisionConfig {
   greatBonus: number;
 }
 
+export type PatternName = 'rapid' | 'sweep' | 'pingpong' | 'mixed' | 'choice';
+
+/** A pattern family biases where and how quickly the next few targets appear. */
+export interface PatternConfig {
+  /** Travel distance is measured ahead of the needle, or behind it (ahead after the next reversal). */
+  reference: 'ahead' | 'behind';
+  /** Preferred travel-distance bands in degrees, cycled one per spawn. */
+  bands: [number, number][];
+  intervalScale: number; // multiplies the phase spawn interval
+  length: [number, number]; // spawns before the next pattern is chosen
+}
+
+export interface ScoringWeights {
+  pacing: number;
+  variety: number;
+  spread: number;
+  strategic: number;
+  boost: number;
+  repetition: number; // penalty
+  congestion: number; // penalty
+}
+
 export interface GenerationConfig {
-  simultaneousTargets: number;
-  minSpawnDistance: number; // deg of travel from needle to target centre
-  maxSpawnDistance: number;
-  minPreparationMs: number; // minimum time before the needle can reach the target, even boosted
-  minTargetGap: number; // deg of clear space between target edges
-  minDistanceVariation: number; // deg; consecutive travel distances should differ by at least this
-  candidateAttempts: number;
-  blueBagSize: number; // shuffle bag: blueBagCount blues in every blueBagSize targets
+  candidateCount: number;
+  minSeparation: number; // deg of clear space between target edges at spawn
+  minPreparationMs: number; // a new target cannot be reachable sooner than this, even boosted
+  rearClearance: number; // deg kept clear behind the needle
+  minArrivalWindowMs: number; // the target must still offer this hit window when the needle first arrives
+  deferRetryMs: number; // wait before retrying when no valid placement exists
+  refillDelayMs: number; // spawn delay when the population drops below the phase minimum
+  minSpawnGapMs: number; // absolute floor between spawn attempts
+  blueBagSize: number; // shuffle bag: blueBagCount blues per blueBagSize targets
   blueBagCount: number;
+  temperature: number; // softmax temperature for weighted candidate selection
+  historySize: number;
+  weights: ScoringWeights;
+  patterns: Record<PatternName, PatternConfig>;
+}
+
+export interface PhaseConfig {
+  name: string;
+  fromMs: number; // elapsed gameplay time at which the phase begins
+  minTargets: number; // below this the scheduler refills promptly
+  maxTargets: number; // hard population ceiling
+  maxCoverage: number; // hard ceiling on the fraction of the dial covered by targets
+  spawnIntervalMs: [number, number];
+  patterns: Partial<Record<PatternName, number>>; // selection weights
 }
 
 export interface InputConfig {
   latencyOffsetMs: number; // subtracted from input timestamps (hardware calibration)
-  debounceMs: number; // repeated primary presses closer than this are ignored
+  debounceMs: number;
 }
 
 export interface GameConfig {
@@ -51,49 +93,73 @@ export interface GameConfig {
   core: CoreConfig;
   precision: PrecisionConfig;
   generation: GenerationConfig;
+  /** Transparent, predetermined progression: the same for every player. */
+  phases: PhaseConfig[];
   input: InputConfig;
 }
 
-/** Provisional defaults — to be tuned with playtesting and simulation (Milestone 5). */
 export const DEFAULT_CONFIG: GameConfig = {
   version: CONFIG_VERSION,
   core: {
     normalSpeed: 180,
     boostedSpeed: 360,
     startTimeMs: 30_000,
-    initialWidth: 40,
-    minWidth: 12,
-    shrinkRate: 0.5,
+    yellowWidth: 40,
+    blueWidth: 40,
+    shrinkRate: 6,
+    expireWidth: 0,
     missCooldownMs: 600,
     yellowPoints: 10,
     bluePoints: 10,
-    blueTimeMs: 2_000,
+    blueTimeMs: 1_500,
+    maxRemainingMs: 0,
+    maxSessionMs: 0,
   },
   precision: {
     enabled: true,
     perfectThreshold: 0.25,
     greatThreshold: 0.6,
-    perfectBonus: 5,
-    greatBonus: 2,
+    perfectBonus: 0,
+    greatBonus: 0,
   },
   generation: {
-    simultaneousTargets: 1,
-    minSpawnDistance: 60,
-    maxSpawnDistance: 300,
-    minPreparationMs: 120,
-    minTargetGap: 10,
-    minDistanceVariation: 25,
-    candidateAttempts: 24,
+    candidateCount: 24,
+    minSeparation: 8,
+    minPreparationMs: 150,
+    rearClearance: 12,
+    minArrivalWindowMs: 60,
+    deferRetryMs: 150,
+    refillDelayMs: 120,
+    minSpawnGapMs: 50,
     blueBagSize: 5,
     blueBagCount: 1,
+    temperature: 0.25,
+    historySize: 6,
+    weights: { pacing: 1.2, variety: 0.6, spread: 0.6, strategic: 0.5, boost: 0.2, repetition: 0.8, congestion: 0.6 },
+    patterns: {
+      rapid: { reference: 'ahead', bands: [[45, 110]], intervalScale: 0.75, length: [3, 5] },
+      sweep: { reference: 'ahead', bands: [[170, 300]], intervalScale: 1.2, length: [2, 3] },
+      pingpong: { reference: 'behind', bands: [[50, 130]], intervalScale: 0.9, length: [3, 4] },
+      mixed: { reference: 'ahead', bands: [[45, 100], [110, 180], [190, 300]], intervalScale: 1, length: [3, 6] },
+      choice: { reference: 'ahead', bands: [[130, 230]], intervalScale: 0.55, length: [2, 3] },
+    },
   },
-  input: {
-    latencyOffsetMs: 0,
-    debounceMs: 20,
-  },
+  phases: [
+    { name: 'Introduction', fromMs: 0, minTargets: 1, maxTargets: 2, maxCoverage: 0.25, spawnIntervalMs: [1100, 1500], patterns: { rapid: 1, mixed: 1, sweep: 1 } },
+    { name: 'Establishment', fromMs: 8_000, minTargets: 1, maxTargets: 3, maxCoverage: 0.35, spawnIntervalMs: [800, 1300], patterns: { rapid: 1, mixed: 1, sweep: 1, pingpong: 1, choice: 1 } },
+    { name: 'Developing', fromMs: 20_000, minTargets: 2, maxTargets: 4, maxCoverage: 0.45, spawnIntervalMs: [600, 1100], patterns: { rapid: 1, mixed: 1.5, sweep: 1, pingpong: 1.5, choice: 2 } },
+    { name: 'Advanced', fromMs: 40_000, minTargets: 2, maxTargets: 5, maxCoverage: 0.5, spawnIntervalMs: [450, 900], patterns: { rapid: 1.5, mixed: 1.5, sweep: 1, pingpong: 1.5, choice: 2 } },
+  ],
+  input: { latencyOffsetMs: 0, debounceMs: 20 },
 };
 
-type DeepPartial<T> = { [K in keyof T]?: T[K] extends object ? DeepPartial<T[K]> : T[K] };
+export type ConfigOverrides = {
+  core?: Partial<CoreConfig>;
+  precision?: Partial<PrecisionConfig>;
+  generation?: Partial<GenerationConfig>;
+  phases?: PhaseConfig[];
+  input?: Partial<InputConfig>;
+};
 
 function deepFreeze<T>(obj: T): T {
   if (obj && typeof obj === 'object' && !Object.isFrozen(obj)) {
@@ -105,7 +171,7 @@ function deepFreeze<T>(obj: T): T {
 
 export function validateConfig(c: GameConfig): string[] {
   const e: string[] = [];
-  const { core, precision: p, generation: g, input } = c;
+  const { core, precision: p, generation: g } = c;
   const pos = (v: number, name: string) => {
     if (!Number.isFinite(v) || v <= 0) e.push(`${name} must be a positive number`);
   };
@@ -116,39 +182,58 @@ export function validateConfig(c: GameConfig): string[] {
   pos(core.boostedSpeed, 'Boosted speed');
   if (core.boostedSpeed <= core.normalSpeed) e.push('Boosted speed must be greater than normal speed');
   pos(core.startTimeMs, 'Starting time');
-  pos(core.initialWidth, 'Initial target width');
-  pos(core.minWidth, 'Minimum target width');
-  if (core.minWidth > core.initialWidth) e.push('Minimum width cannot exceed initial width');
-  if (core.initialWidth > 120) e.push('Initial target width cannot exceed 120 degrees');
+  for (const [w, name] of [[core.yellowWidth, 'Yellow width'], [core.blueWidth, 'Blue width']] as const) {
+    pos(w, name);
+    if (w > 120) e.push(`${name} cannot exceed 120 degrees`);
+    if (w <= core.expireWidth) e.push(`${name} must be greater than the expiry width`);
+  }
   nonNeg(core.shrinkRate, 'Shrink rate');
+  if (core.shrinkRate >= core.normalSpeed) e.push('Shrink rate must be far below the needle speed');
+  nonNeg(core.expireWidth, 'Expiry width');
   nonNeg(core.missCooldownMs, 'Miss cooldown');
   nonNeg(core.yellowPoints, 'Yellow points');
   nonNeg(core.bluePoints, 'Blue points');
   nonNeg(core.blueTimeMs, 'Blue time bonus');
+  nonNeg(core.maxRemainingMs, 'Time bank cap');
+  nonNeg(core.maxSessionMs, 'Session limit');
+  if (core.maxSessionMs > 0 && core.maxSessionMs < core.startTimeMs) e.push('Session limit cannot be shorter than the starting time');
   if (!(p.perfectThreshold > 0 && p.perfectThreshold <= p.greatThreshold && p.greatThreshold <= 1))
     e.push('Precision thresholds must satisfy 0 < perfect <= great <= 1');
-  if (!Number.isInteger(g.simultaneousTargets) || g.simultaneousTargets < 1 || g.simultaneousTargets > 4)
-    e.push('Simultaneous targets must be 1-4');
-  if (g.minSpawnDistance <= core.initialWidth / 2)
-    e.push('Minimum spawn distance must exceed half the initial width (no spawning under the needle)');
-  if (g.maxSpawnDistance < g.minSpawnDistance || g.maxSpawnDistance > 360 - core.initialWidth)
-    e.push('Maximum spawn distance must be between the minimum and 360 minus the initial width');
-  if (!Number.isInteger(g.blueBagSize) || g.blueBagCount < 0 || g.blueBagCount > g.blueBagSize)
+  if (!Number.isInteger(g.candidateCount) || g.candidateCount < 1) e.push('Candidate count must be at least 1');
+  if (!Number.isInteger(g.blueBagSize) || g.blueBagSize < 1 || g.blueBagCount < 0 || g.blueBagCount > g.blueBagSize)
     e.push('Blue bag settings are invalid');
-  nonNeg(input.debounceMs, 'Debounce');
+  pos(g.temperature, 'Selection temperature');
+  pos(g.deferRetryMs, 'Defer retry delay');
+  pos(g.minSpawnGapMs, 'Minimum spawn gap');
+  if (!c.phases.length || c.phases[0].fromMs !== 0) e.push('The first phase must start at 0');
+  c.phases.forEach((ph, i) => {
+    if (i > 0 && ph.fromMs <= c.phases[i - 1].fromMs) e.push('Phases must start in increasing order');
+    if (ph.minTargets < 1 || ph.maxTargets < ph.minTargets || ph.maxTargets > 12) e.push(`Phase ${ph.name}: invalid population limits`);
+    if (!(ph.maxCoverage > 0 && ph.maxCoverage <= 0.9)) e.push(`Phase ${ph.name}: coverage ceiling must be between 0 and 0.9`);
+    if (ph.spawnIntervalMs[0] <= 0 || ph.spawnIntervalMs[1] < ph.spawnIntervalMs[0]) e.push(`Phase ${ph.name}: invalid spawn interval`);
+    const names = Object.keys(ph.patterns) as PatternName[];
+    if (!names.some((n) => (ph.patterns[n] ?? 0) > 0 && g.patterns[n])) e.push(`Phase ${ph.name}: needs at least one pattern`);
+  });
   return e;
 }
 
 /** Merge overrides onto the defaults, validate, and return an immutable snapshot. */
-export function createConfig(overrides: DeepPartial<GameConfig> = {}): GameConfig {
-  const merged: GameConfig = {
+export function createConfig(o: ConfigOverrides = {}): GameConfig {
+  const merged: GameConfig = structuredClone({
     version: CONFIG_VERSION,
-    core: { ...DEFAULT_CONFIG.core, ...overrides.core },
-    precision: { ...DEFAULT_CONFIG.precision, ...overrides.precision },
-    generation: { ...DEFAULT_CONFIG.generation, ...overrides.generation },
-    input: { ...DEFAULT_CONFIG.input, ...overrides.input },
-  };
+    core: { ...DEFAULT_CONFIG.core, ...o.core },
+    precision: { ...DEFAULT_CONFIG.precision, ...o.precision },
+    generation: { ...DEFAULT_CONFIG.generation, ...o.generation },
+    phases: o.phases ?? DEFAULT_CONFIG.phases,
+    input: { ...DEFAULT_CONFIG.input, ...o.input },
+  });
   const errors = validateConfig(merged);
   if (errors.length) throw new Error(`Invalid configuration: ${errors.join('; ')}`);
   return deepFreeze(merged);
+}
+
+export function phaseIndexAt(config: GameConfig, t: number): number {
+  let i = 0;
+  while (i + 1 < config.phases.length && config.phases[i + 1].fromMs <= t) i++;
+  return i;
 }
