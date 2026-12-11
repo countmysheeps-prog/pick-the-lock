@@ -177,8 +177,11 @@ export class DevTools {
         setTimeout(() => URL.revokeObjectURL(url), 5000);
         this.say(`Telemetry saved as ${a.download} (${size}). If nothing downloaded, use Copy telemetry.`);
       }
-    } catch (err) {
-      this.say(`Could not ${how} telemetry: ${(err as Error).message}`);
+    } catch {
+      // Embedded pages often block downloads and the clipboard. Show the record instead.
+      this.output.textContent = json;
+      this.output.hidden = false;
+      this.say(`This page cannot ${how === 'copy' ? 'use the clipboard' : 'download files'}. The record (${size}) is shown below: select it and copy.`);
     }
   }
 
