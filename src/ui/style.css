@@ -33,7 +33,8 @@ body {
 }
 .panel {
   position: fixed;
-  left: 50%;
+  /* The open developer dashboard takes the left of a wide screen; panels centre in what is left. */
+  left: calc(50% + var(--dev-inset, 0px) / 2);
   top: 50%;
   transform: translate(-50%, -50%);
   width: min(420px, calc(100vw - 32px));
@@ -272,17 +273,91 @@ summary {
   color: var(--muted);
   text-decoration: line-through;
 }
-#debug {
+/* Developer dashboard. The readout lets clicks through to the dial; the tools do not. */
+#dev {
   position: fixed;
   top: 8px;
   left: 8px;
-  margin: 0;
+  z-index: 20;
+  width: min(720px, calc(100vw - 16px));
+  max-height: calc(100vh - 16px);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
   padding: 8px 10px;
-  background: rgba(0, 0, 0, 0.72);
+  background: rgba(0, 0, 0, 0.66);
   color: #9fe870;
   font: 11px/1.45 ui-monospace, Menlo, Consolas, monospace;
   border-radius: 8px;
   pointer-events: none;
+}
+#dev[hidden] {
+  display: none;
+}
+@media (max-width: 760px) {
+  /* Too narrow for the full lines: wrap them so nothing is cut off. */
+  #dev {
+    font-size: 10px;
+  }
+  #dev pre {
+    white-space: pre-wrap;
+  }
+}
+#dev pre {
+  margin: 0;
+  font: inherit;
+}
+.dev-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+  pointer-events: auto;
+}
+.dev-bar button,
+.dev-bar input {
+  padding: 3px 8px;
+  border: 1px solid #3c5a2e;
+  border-radius: 6px;
+  background: #0d160a;
+  color: #c8f5a8;
+  font: inherit;
+}
+.dev-bar button:hover:not(:disabled) {
+  background: #1b2c13;
+}
+.dev-bar button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.dev-bar button:focus-visible,
+.dev-bar input:focus-visible {
+  outline: 2px solid #9fe870;
+  outline-offset: 1px;
+}
+.dev-bar input {
+  width: 96px;
+  -webkit-user-select: text;
+  user-select: text;
+}
+.dev-status {
+  min-height: 1.45em;
+  color: #e9eef7;
+}
+.dev-output {
+  max-height: 34vh;
+  overflow: auto;
+  padding-top: 6px;
+  border-top: 1px solid #3c5a2e;
+  color: #c8f5a8;
+  pointer-events: auto;
+  touch-action: pan-x pan-y;
+  -webkit-user-select: text;
+  user-select: text;
+}
+.dev-output[hidden] {
+  display: none;
 }
 #touch {
   position: fixed;

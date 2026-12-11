@@ -2,7 +2,7 @@
 
 A skill-based arcade timing game. A needle sweeps around a dial while targets appear, shrink and vanish on their own. Press to hit a target as the needle crosses it; every hit flips the needle's direction, and blue targets add time.
 
-**Status:** V2, Milestones 1–3 done, 4 and 5 partly. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design, the maths, first simulation numbers and what remains. V1 is kept on the `v1` branch.
+**Status:** V2, Milestones 1–5 done; 6 (simulation and balancing) and 7 (game feel) remain. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design, the maths, simulation numbers and what remains. V1 is kept on the `v1` branch.
 
 ## Rule sets
 
@@ -17,7 +17,7 @@ The menu offers two rule sets. Either can be fine-tuned under Game settings.
 | --- | --- | --- | --- |
 | Hit | Space, Enter or J | Left click | HIT button |
 | Boost (hold) | Shift or K | Right button | BOOST button |
-| Debug overlay | `` ` `` | | |
+| Developer dashboard | `` ` `` to open, then `P` pause and `.` step | Link at the bottom of the menu; buttons on the dashboard | The same link and buttons |
 
 ## Run it
 
@@ -29,11 +29,15 @@ npm install
 npm run dev
 ```
 
-Other commands: `npm test` runs the rule tests, `npm run sim` prints bot balance numbers (`npm run sim -- reference` for the footage rule set), `npm run build` produces a single self-contained `dist/index.html`.
+Other commands: `npm test` runs the rule tests, `npm run sim` prints bot balance numbers (`npm run sim -- reference` for the footage rule set), `npm run build` produces a single self-contained `dist/index.html`, and `npm run build:production` does the same into `dist-production/` without the developer dashboard.
+
+## Developer dashboard
+
+Shows what the game is doing and why: the needle, the clock, the pacing stage and beat, the density controller, the director's last decision with its scores, the predicted best route drawn on the dial, every target's fate, and the player's skill estimates. It can pause, step one event at a time, load a seed, replay the last round, save the round's telemetry as JSON, run the bots and compare the two rule sets. See section 15 of the architecture document.
 
 ## Layout
 
 - `src/core` — the deterministic game rules. No browser code; runs anywhere.
-- `src/ui` — canvas rendering, sound, input timestamps, menus.
+- `src/ui` — canvas rendering, sound, input timestamps, menus, the developer dashboard.
 - `tests` — automated tests for the rules.
 - `scripts` — the bot balance check.

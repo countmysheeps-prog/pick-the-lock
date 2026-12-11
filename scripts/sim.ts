@@ -6,9 +6,9 @@
  *   npm run sim              (V2 default)
  *   npm run sim -- reference (the footage-measured rule set)
  */
+import { BOTS, botRound } from '../src/core/bots';
 import type { Summary } from '../src/core/game';
 import { presetById, presetConfig } from '../src/core/presets';
-import { botRound } from '../tests/helpers';
 
 // The preset id is the first argument; read it without needing Node's type definitions.
 const argv = (globalThis as { process?: { argv: string[] } }).process?.argv ?? [];
@@ -16,12 +16,7 @@ const preset = presetById(argv[2]);
 const config = presetConfig(preset.id, { maxSessionMs: 600_000 });
 console.log(`rule set: ${preset.label}`);
 const SESSIONS = 60;
-const bots = [
-  { name: 'sloppy', noiseMs: 90, boostChance: 0.1 },
-  { name: 'average', noiseMs: 45, boostChance: 0.3 },
-  { name: 'sharp', noiseMs: 15, boostChance: 0.6 },
-  { name: 'near-perfect, always boosting', noiseMs: 4, boostChance: 1 },
-];
+const bots = BOTS;
 
 console.log('bot'.padEnd(31), 'score  time(s) max(s)  accuracy  hits/s  recovery  avg pop  expired');
 for (const bot of bots) {

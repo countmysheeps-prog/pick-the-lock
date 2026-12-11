@@ -2,21 +2,26 @@
  * Browser shell: input timestamps, the frame loop, menus and results.
  * Game rules live in src/core; this file only feeds it timestamped inputs and draws.
  */
-import { GAME_VERSION, type CoreConfig, type GameConfig } from '../core/config';
+import type { CoreConfig, GameConfig } from '../core/config';
 import { GameCore, type GameEvent, type Summary } from '../core/game';
-import { arrival } from '../core/lookahead';
-import { coveredDegrees } from '../core/occupancy';
 import { DEFAULT_PRESET, presetById, presetConfig, presetCore, PRESETS, type PresetId } from '../core/presets';
-import type { RecordedInput, Recording } from '../core/replay';
+import { applyInput, type RecordedInput, type Recording } from '../core/replay';
 import { randomSeed, stream } from '../core/rng';
+import type { SessionInfo } from '../core/telemetry';
 import { Sfx } from './audio';
+import { DevTools } from './dev';
 import { Renderer } from './render';
+
+/**
+ * The developer dashboard is compiled out of production builds:
+ * `npm run build:production` sets VITE_DEVTOOLS=off, which makes this a constant false.
+ */
+const DEVTOOLS = import.meta.env.VITE_DEVTOOLS !== 'off';
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const canvas = $<HTMLCanvasElement>('stage');
 const menu = $('menu');
 const results = $('results');
-const debugEl = $('debug');
 const touchEl = $('touch');
 
 const sfx = new Sfx();
@@ -175,18 +180,32 @@ let countdownStart = 0;
 let lastCountdownStep = -1;
 let hiddenAt: number | null = null;
 let resultsShownAt = 0;
-let debugOn = false;
+let session: SessionInfo | null = null;
+/** Wall-clock time at which the game clock was frozen by the dashboard, or null when running. */
+let pausedAt: number | null = null;
+/** A recording being played back instead of live input. */
+let playback: { inputs: RecordedInput[]; next: number } | null = null;
+/** Width the open dashboard takes on the left, as last written to the page. */
+let shownInset = 0;
 const boostSources = new Set<string>();
 const COUNTDOWN_STEP_MS = 550;
 const MILESTONES = new Set([5, 10, 20, 30, 50, 75, 100]);
 
-function startRound(): void {
-  const config = readConfig();
+/** Start a round. Given a recording, play it back instead of taking live input. */
+function startRound(rec?: Recording): void {
+  const config = rec ? rec.config : readConfig();
   if (!config) return;
   sfx.unlock();
-  const seed = randomSeed();
+  const seed = rec ? rec.seed : (dev?.seed() ?? randomSeed());
   game = new GameCore(config, seed);
-  recording = { config, seed, inputs: [] };
+  recording = { config, seed, inputs: rec ? [...rec.inputs] : [] };
+  playback = rec ? { inputs: rec.inputs, next: 0 } : null;
+  session = {
+    id: `${seed.toString(36)}-${Date.now().toString(36)}`,
+    startedAt: new Date().toISOString(),
+    ruleSet: rec ? session?.ruleSet : presetId,
+  };
+  pausedAt = null;
   renderer.reset(stream(seed, 'cosmetic'));
   renderer.handle(game.log, performance.now());
   boostSources.clear();
@@ -201,13 +220,15 @@ function startRound(): void {
 
 /** Convert an event timestamp to gameplay time, applying the latency calibration. */
 function gameTime(stamp: number): number {
+  const latency = game?.config.input.latencyOffsetMs ?? 0;
+  if (pausedAt !== null) return pausedAt - origin - latency; // the clock is frozen: a press lands now
   const now = performance.now();
   const s = Math.abs(stamp - now) < 1000 ? stamp : now; // guard against odd event clocks
-  return s - origin - (game?.config.input.latencyOffsetMs ?? 0);
+  return s - origin - latency;
 }
 
 function send(input: RecordedInput): void {
-  if (!game || phase !== 'playing' || input.t < 0) return;
+  if (!game || phase !== 'playing' || playback || input.t < 0) return;
   // Record the effective time (never before the core clock) so the replay is exact.
   input = { ...input, t: Math.max(input.t, game.now) };
   recording!.inputs.push(input);
@@ -249,11 +270,11 @@ function showResults(s: Summary): void {
   resultsShownAt = performance.now();
   const key = bestKey(game!.config);
   const previous = store.get<number>(key);
-  const isBest = s.score > 0 && (previous === null || s.score > previous);
+  const isBest = !playback && s.score > 0 && (previous === null || s.score > previous);
   if (isBest) store.set(key, s.score);
 
   const flag = $('results-flag');
-  flag.textContent = isBest && previous !== null ? 'New personal best' : "Time's up";
+  flag.textContent = playback ? 'Replay finished' : isBest && previous !== null ? 'New personal best' : "Time's up";
   flag.classList.toggle('new-best', isBest && previous !== null);
   $('r-score').textContent = num(s.score);
   $('r-best').textContent =
@@ -294,8 +315,8 @@ function showResults(s: Summary): void {
   results.hidden = false;
 }
 
-$('start').addEventListener('click', startRound);
-$('again').addEventListener('click', startRound);
+$('start').addEventListener('click', () => startRound());
+$('again').addEventListener('click', () => startRound());
 $('to-menu').addEventListener('click', () => {
   phase = 'menu';
   results.hidden = true;
@@ -310,12 +331,18 @@ const BOOST_KEYS = new Set(['ShiftLeft', 'ShiftRight', 'KeyK']);
 const typing = (e: Event) => e.target instanceof HTMLInputElement;
 
 window.addEventListener('keydown', (e) => {
-  if (e.code === 'Backquote') {
-    debugOn = !debugOn;
-    debugEl.hidden = !debugOn;
+  if (dev && e.code === 'Backquote') {
+    e.preventDefault();
+    dev.toggle();
     return;
   }
   if (typing(e)) return;
+  if (dev?.open && !e.repeat && (e.code === 'KeyP' || e.code === 'Period')) {
+    e.preventDefault();
+    if (e.code === 'KeyP') setPaused(pausedAt === null);
+    else step();
+    return;
+  }
   if (HIT_KEYS.has(e.code)) {
     e.preventDefault();
     if (e.repeat) return;
@@ -375,11 +402,68 @@ document.addEventListener('visibilitychange', () => {
     hiddenAt = performance.now();
   } else if (hiddenAt !== null) {
     const away = performance.now() - hiddenAt;
-    origin += away;
+    if (pausedAt === null) origin += away; // a paused clock catches up when it resumes
     countdownStart += away;
     hiddenAt = null;
   }
 });
+
+// ---------- Developer tools ----------
+function setPaused(paused: boolean): void {
+  if (phase !== 'playing') return;
+  if (paused && pausedAt === null) {
+    pausedAt = performance.now();
+  } else if (!paused && pausedAt !== null) {
+    origin += performance.now() - pausedAt;
+    pausedAt = null;
+  }
+}
+
+/** While paused: move the clock to the next game event (or the next replayed input). */
+function step(): void {
+  if (phase !== 'playing' || pausedAt === null || !game) return;
+  let next = game.nextEventAt;
+  if (playback && playback.next < playback.inputs.length) next = Math.min(next, playback.inputs[playback.next].t);
+  if (Number.isFinite(next)) pausedAt = origin + Math.max(next, pausedAt - origin);
+}
+
+const dev = DEVTOOLS
+  ? new DevTools(
+      {
+        game: () => game,
+        recording: () => recording,
+        session: () => session,
+        state: () => phase,
+        paused: () => pausedAt !== null,
+        replaying: () => playback !== null,
+        setPaused,
+        step,
+        playRecording: (rec) => startRound(rec),
+        menuConfig: () => {
+          try {
+            return presetConfig(presetId, formCore());
+          } catch {
+            return null;
+          }
+        },
+        presetId: () => presetId,
+      },
+      $('dev'),
+    )
+  : null;
+
+if (dev) {
+  // A way in without a keyboard. Built here, so a production build has no trace of it.
+  const open = document.createElement('button');
+  open.type = 'button';
+  open.className = 'link';
+  open.textContent = 'Developer dashboard ( ` )';
+  open.addEventListener('click', () => {
+    dev.toggle();
+    open.blur();
+  });
+  $('menu').append(open);
+}
 
 const muteBtn = $('mute');
 muteBtn.addEventListener('click', () => {
@@ -404,58 +488,29 @@ function frame(now: number): void {
       lastCountdownStep = step;
     }
   }
-  const t = phase === 'countdown' || !game ? 0 : Math.max(0, now - origin);
-  if (phase === 'playing' && game) react(game.advanceTo(t));
-
-  renderer.draw({ game, t, countdown, bottomInset: isTouch ? 116 : 0, showHud: phase === 'playing' || phase === 'countdown' }, now);
-  if (debugOn) drawDebug(t);
-  requestAnimationFrame(frame);
-}
-
-function drawDebug(t: number): void {
-  if (!game) {
-    debugEl.textContent = `v${GAME_VERSION} — start a round`;
-    return;
+  const t = phase === 'countdown' || !game ? 0 : Math.max(0, (pausedAt ?? now) - origin);
+  if (phase === 'playing' && game) {
+    // A replay feeds the recorded inputs at their own timestamps; the frame rate does not matter.
+    while (playback && playback.next < playback.inputs.length && playback.inputs[playback.next].t <= t) {
+      react(applyInput(game, playback.inputs[playback.next++]));
+    }
+    if (phase === 'playing') react(game.advanceTo(t));
   }
-  const c = game.config.core;
-  const angle = game.angleAt(t);
-  const sum = game.summary();
-  const last = [...game.log].reverse().find((e) => e.kind === 'hit' || e.kind === 'miss');
-  const lastErr =
-    last && last.kind === 'hit'
-      ? `${last.timingErrorMs.toFixed(1)} ms (${last.grade})`
-      : last && last.kind === 'miss' && last.angularError !== null
-        ? `miss by ${last.angularError.toFixed(1)}°${last.intendedTargetId === null ? ' (intent unclear)' : ''}`
-        : '—';
-  const lastSpawn = [...game.log].reverse().find((e) => e.kind === 'spawn');
-  const d = lastSpawn && lastSpawn.kind === 'spawn' ? lastSpawn.decision : null;
-  const defers: Record<string, number> = {};
-  for (const e of game.log) if (e.kind === 'defer') defers[e.reason] = (defers[e.reason] ?? 0) + 1;
-  const covered = coveredDegrees(game.targets.map((x) => ({ center: x.center, half: game!.widthOf(x, t) / 2 })));
-  const ms = (v: number) => (Number.isFinite(v) ? `${Math.round(v)}`.padStart(5) : '    —');
-  const rows = game.targets.map((x) => {
-    const n = arrival(x, angle, game!.direction, c.normalSpeed, t, game!.endsAt);
-    const b = arrival(x, angle, game!.direction, c.boostedSpeed, t, game!.endsAt);
-    return `#${String(x.id).padEnd(3)} ${x.type.padEnd(6)} w ${game!.widthOf(x, t).toFixed(1).padStart(4)}°  age ${ms(t - x.spawnTime)}  left ${ms(x.expireTime - t)}  arrive n ${ms(n.reachable ? n.entryTime - t : NaN)} / b ${ms(b.reachable ? b.entryTime - t : NaN)}  win ${ms(n.windowMs)}`;
-  });
-  debugEl.textContent = [
-    `v${GAME_VERSION}  config ${game.config.version}  seed ${game.seed}`,
-    `needle     ${angle.toFixed(1)}°  ${game.direction * game.speed}°/s ${game.boosted ? '(boost)' : ''}  cooldown ${game.cooldownRemainingAt(t).toFixed(0)} ms`,
-    `time       ${(game.remainingAt(t) / 1000).toFixed(2)} s left  recovery ${sum.timeRecoveryRatio.toFixed(2)}`,
-    `phase      ${game.phase.name}  (max ${game.phase.maxTargets} targets, ${Math.round(game.phase.maxCoverage * 100)}% coverage)`,
-    `playfield  ${game.targets.length} active  coverage ${Math.round((covered / 360) * 100)}%  avg pop ${sum.averagePopulation.toFixed(2)}`,
-    `next spawn ${ms(game.nextSpawnAt - t)} ms  deferrals ${JSON.stringify(defers)}`,
-    d ? `last spawn ${d.pattern}#${d.patternStep}  wanted ${d.preferredDistance.toFixed(0)}° got ${d.travelDistance.toFixed(0)}°  utility ${d.utility.toFixed(2)} (best ${d.bestUtility.toFixed(2)})  ${d.rejected}/${d.candidates} rejected` : '',
-    `last input ${lastErr}   accuracy ${Math.round(sum.accuracy * 100)}%  boosted ${Math.round(sum.boostedAccuracy * 100)}%`,
-    `inputs     ${recording?.inputs.length ?? 0} recorded`,
-    '',
-    ...rows,
-  ].join('\n');
+
+  const debug = dev?.open ? dev.frame(t, now) : null;
+  const leftInset = dev?.inset ?? 0;
+  if (leftInset !== shownInset) {
+    shownInset = leftInset;
+    document.documentElement.style.setProperty('--dev-inset', `${leftInset}px`);
+  }
+  const banner = phase === 'menu' ? null : playback ? 'REPLAY' : pausedAt !== null ? 'PAUSED' : null;
+  renderer.draw({ game, t, countdown, bottomInset: isTouch ? 116 : 0, leftInset, showHud: phase === 'playing' || phase === 'countdown', banner, debug }, now);
+  requestAnimationFrame(frame);
 }
 
 requestAnimationFrame(frame);
 
 // Development hook for automated browser checks; stripped from production builds.
 if (import.meta.env.DEV) {
-  (window as unknown as Record<string, unknown>).__ptl = { game: () => game, origin: () => origin, phase: () => phase };
+  (window as unknown as Record<string, unknown>).__ptl = { game: () => game, origin: () => origin, phase: () => phase, recording: () => recording, dev };
 }

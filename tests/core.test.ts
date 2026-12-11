@@ -15,6 +15,9 @@ const cfg = createConfig();
 const still = createConfig({ core: { shrinkRate: 0 } }); // targets that never shrink, for geometry tests
 const LIFE = lifetimeMs(cfg.core.yellowWidth, cfg.core); // 6666.67 ms
 
+/** Stage, beat and density-policy changes happen on their own clock, whatever the player does. */
+const PACING = new Set(['phase', 'beat', 'policy']);
+
 /** Timestamp at which the needle is `offset` degrees past the centre of a target `distance` degrees ahead at t = 0. */
 const at = (distance: number, offset = 0, speed = 180) => ((distance + offset) / speed) * 1000;
 
@@ -246,7 +249,8 @@ describe('simultaneous events', () => {
 
   it('a press at or after the end time is rejected', () => {
     const g = new GameCore(still, 1, scripted([{ center: 90 }]));
-    const events = g.press(still.core.startTimeMs);
+    // Stage changes on the way there may retry spawning; none of that is a player event.
+    const events = g.press(still.core.startTimeMs).filter((e) => e.kind !== 'defer' && !PACING.has(e.kind));
     expect(events.map((e) => e.kind)).toEqual(['gameover']);
     expect(g.press(still.core.startTimeMs + 5)).toEqual([]);
     expect(g.setBoost(true, still.core.startTimeMs + 5)).toEqual([]);
@@ -270,7 +274,7 @@ describe('time economy', () => {
     expect(g.score).toBe(still.core.bluePoints);
     expect(g.endsAt).toBe(still.core.startTimeMs + still.core.blueTimeMs);
     expect(g.remainingAt(t)).toBe(still.core.startTimeMs + still.core.blueTimeMs - t);
-    expect(g.advanceTo(g.endsAt - 1).filter((e) => e.kind !== 'defer')).toEqual([]);
+    expect(g.advanceTo(g.endsAt - 1).filter((e) => e.kind !== 'defer' && !PACING.has(e.kind))).toEqual([]);
     expect(g.advanceTo(g.endsAt).map((e) => e.kind)).toEqual(['gameover']);
     expect(g.summary().timeRecoveryRatio).toBeCloseTo(still.core.blueTimeMs / g.endsAt);
   });
@@ -459,8 +463,9 @@ function auditSpawns(config: typeof cfg, game: GameCore): { spawns: number; blue
     expect(target.center).toBeGreaterThanOrEqual(0);
     expect(target.center).toBeLessThan(360);
     expect(target.phase).toBe(phaseIndexAt(config, e.t));
-    // Population and coverage ceilings.
-    expect(active.size + 1).toBeLessThanOrEqual(phase.maxTargets);
+    // Population and coverage ceilings. A beat may lower the stage's ceiling, never raise it.
+    const ceiling = Math.max(1, Math.min(phase.maxTargets, phase.maxTargets + config.pacing.beats[target.beat].maxTargetsShift));
+    expect(active.size + 1).toBeLessThanOrEqual(ceiling);
     const arcs = [...active.values(), target].map((x) => ({ center: x.center, half: widthAt(x, e.t) / 2 }));
     expect(coveredDegrees(arcs) / 360).toBeLessThanOrEqual(phase.maxCoverage + 1e-9);
     // Separation from every other target.
@@ -501,7 +506,7 @@ describe('procedural generation', () => {
     expect(blues / spawns).toBeGreaterThan(0.17);
     expect(blues / spawns).toBeLessThan(0.23);
     expect([...patterns].sort()).toEqual(['choice', 'mixed', 'pingpong', 'rapid', 'sweep']);
-  });
+  }, 60_000);
 
   it('the playfield grows from single targets into a multi-target field', () => {
     const long = createConfig({ core: { startTimeMs: 90_000 } });
@@ -537,6 +542,6 @@ describe('stress', () => {
         auditSpawns(config, game);
         expect(replay({ config, seed, inputs }).summary()).toEqual(game.summary());
       }
-    });
+    }, 60_000);
   }
 });

@@ -5,9 +5,9 @@
  * Every number here is provisional until tested by simulation and human play.
  */
 
-export const CONFIG_VERSION = '2.1.0';
-export const GAME_VERSION = '0.2.1';
-export const GENERATOR_VERSION = 'director-2.0';
+export const CONFIG_VERSION = '2.2.0';
+export const GAME_VERSION = '0.3.0';
+export const GENERATOR_VERSION = 'director-2.1';
 
 export interface CoreConfig {
   normalSpeed: number; // deg/s
@@ -44,6 +44,8 @@ export interface PatternConfig {
   bands: [number, number][];
   intervalScale: number; // multiplies the phase spawn interval
   length: [number, number]; // spawns before the next pattern is chosen
+  /** Multiplies the scoring weights while this pattern runs, e.g. `choice` leans on `strategic`. */
+  emphasis?: Partial<ScoringWeights>;
 }
 
 export interface ScoringWeights {
@@ -73,6 +75,7 @@ export interface GenerationConfig {
   patterns: Record<PatternName, PatternConfig>;
 }
 
+/** A stage of the progression. Stages follow elapsed time only, so they are the same for every player. */
 export interface PhaseConfig {
   name: string;
   fromMs: number; // elapsed gameplay time at which the phase begins
@@ -81,6 +84,47 @@ export interface PhaseConfig {
   maxCoverage: number; // hard ceiling on the fraction of the dial covered by targets
   spawnIntervalMs: [number, number];
   patterns: Partial<Record<PatternName, number>>; // selection weights
+  /** Beats the pacing machine may use in this stage, besides `flow`. Omit for flow only. */
+  beats?: BeatName[];
+  /**
+   * Density band in live opportunities (fresh-target equivalents the needle can still reach).
+   * Below the first value the scheduler fills faster; above the second it returns to the
+   * normal interval. Omit to leave the density controller off for this stage.
+   */
+  density?: [number, number];
+}
+
+export type BeatName = 'flow' | 'burst' | 'choice' | 'breather';
+
+/**
+ * A beat is a short pacing state inside a stage. It can only vary the stage's rules
+ * within the stage's own ceilings; it never touches speeds, shrinking or scoring.
+ */
+export interface BeatConfig {
+  durationMs: [number, number]; // minimum and maximum time spent in the beat
+  intervalScale: number; // multiplies the stage's spawn interval
+  minTargetsShift: number; // added to the stage's refill floor
+  maxTargetsShift: number; // added to the stage's ceiling; never positive
+  patternBias: Partial<Record<PatternName, number>>; // multiplies the stage's pattern weights
+  next: Partial<Record<BeatName, number>>; // permitted transitions and their weights
+}
+
+export interface PacingConfig {
+  beats: Record<BeatName, BeatConfig>;
+}
+
+export interface DensityConfig {
+  smoothingMs: number; // time constant of the smoothed opportunity estimate
+  fillIntervalScale: number; // spawn interval multiplier while the dial is below its band
+  minDwellMs: number; // a policy is kept at least this long (with the band, this is the hysteresis)
+}
+
+export interface PredictionConfig {
+  lookaheadDepth: number; // hypothetical successful hits searched ahead
+  beamWidth: number; // partial routes kept per level
+  maxEvaluations: number; // computation budget: arrival calculations per search
+  minWindowMs: number; // a predicted hit counts only if this much of its window is usable
+  minReactionMs: number; // shortest gap between two hits a person can manage
 }
 
 export interface InputConfig {
@@ -95,6 +139,9 @@ export interface GameConfig {
   generation: GenerationConfig;
   /** Transparent, predetermined progression: the same for every player. */
   phases: PhaseConfig[];
+  pacing: PacingConfig;
+  density: DensityConfig;
+  prediction: PredictionConfig;
   input: InputConfig;
 }
 
@@ -141,15 +188,29 @@ export const DEFAULT_CONFIG: GameConfig = {
       sweep: { reference: 'ahead', bands: [[170, 300]], intervalScale: 1.2, length: [2, 3] },
       pingpong: { reference: 'behind', bands: [[50, 130]], intervalScale: 0.9, length: [3, 4] },
       mixed: { reference: 'ahead', bands: [[45, 100], [110, 180], [190, 300]], intervalScale: 1, length: [3, 6] },
-      choice: { reference: 'ahead', bands: [[130, 230]], intervalScale: 0.55, length: [2, 3] },
+      choice: { reference: 'ahead', bands: [[130, 230]], intervalScale: 0.55, length: [2, 3], emphasis: { strategic: 4, pacing: 0.5 } },
     },
   },
   phases: [
     { name: 'Introduction', fromMs: 0, minTargets: 1, maxTargets: 2, maxCoverage: 0.25, spawnIntervalMs: [1100, 1500], patterns: { rapid: 1, mixed: 1, sweep: 1 } },
-    { name: 'Establishment', fromMs: 8_000, minTargets: 1, maxTargets: 3, maxCoverage: 0.35, spawnIntervalMs: [800, 1300], patterns: { rapid: 1, mixed: 1, sweep: 1, pingpong: 1, choice: 1 } },
-    { name: 'Developing', fromMs: 20_000, minTargets: 2, maxTargets: 4, maxCoverage: 0.45, spawnIntervalMs: [600, 1100], patterns: { rapid: 1, mixed: 1.5, sweep: 1, pingpong: 1.5, choice: 2 } },
-    { name: 'Advanced', fromMs: 40_000, minTargets: 2, maxTargets: 5, maxCoverage: 0.5, spawnIntervalMs: [450, 900], patterns: { rapid: 1.5, mixed: 1.5, sweep: 1, pingpong: 1.5, choice: 2 } },
+    { name: 'Establishment', fromMs: 8_000, minTargets: 1, maxTargets: 3, maxCoverage: 0.35, spawnIntervalMs: [800, 1300], patterns: { rapid: 1, mixed: 1, sweep: 1, pingpong: 1, choice: 1 }, beats: ['choice'], density: [0.7, 1.3] },
+    { name: 'Developing', fromMs: 20_000, minTargets: 2, maxTargets: 4, maxCoverage: 0.45, spawnIntervalMs: [600, 1100], patterns: { rapid: 1, mixed: 1.5, sweep: 1, pingpong: 1.5, choice: 2 }, beats: ['burst', 'choice', 'breather'], density: [1.0, 1.8] },
+    { name: 'Advanced', fromMs: 40_000, minTargets: 2, maxTargets: 5, maxCoverage: 0.5, spawnIntervalMs: [450, 900], patterns: { rapid: 1.5, mixed: 1.5, sweep: 1, pingpong: 1.5, choice: 2 }, beats: ['burst', 'choice', 'breather'], density: [1.3, 2.3] },
   ],
+  pacing: {
+    beats: {
+      // Steady rhythm. Neutral: it leaves the stage's rules exactly as written.
+      flow: { durationMs: [5000, 9000], intervalScale: 1, minTargetsShift: 0, maxTargetsShift: 0, patternBias: {}, next: { burst: 1, choice: 1.5, breather: 0.5 } },
+      // Rapid interaction: quick spawns, short hops, a fuller dial.
+      burst: { durationMs: [3000, 5000], intervalScale: 0.65, minTargetsShift: 1, maxTargetsShift: 0, patternBias: { rapid: 3, pingpong: 2, sweep: 0.25, choice: 0.5 }, next: { breather: 1.5, flow: 1 } },
+      // Strategic choice: targets that make the order of play matter.
+      choice: { durationMs: [4000, 7000], intervalScale: 0.85, minTargetsShift: 1, maxTargetsShift: 0, patternBias: { choice: 4, rapid: 0.5 }, next: { flow: 1.5, burst: 0.5, breather: 0.5 } },
+      // Lower-density transition: slower spawns, long sweeps, one target fewer.
+      breather: { durationMs: [2500, 4000], intervalScale: 1.5, minTargetsShift: -1, maxTargetsShift: -1, patternBias: { sweep: 2, mixed: 1.5, rapid: 0.5, choice: 0.25 }, next: { flow: 1.5, choice: 1, burst: 0.5 } },
+    },
+  },
+  density: { smoothingMs: 1500, fillIntervalScale: 0.75, minDwellMs: 1000 },
+  prediction: { lookaheadDepth: 3, beamWidth: 6, maxEvaluations: 4000, minWindowMs: 40, minReactionMs: 120 },
   input: { latencyOffsetMs: 0, debounceMs: 20 },
 };
 
@@ -158,8 +219,13 @@ export type ConfigOverrides = {
   precision?: Partial<PrecisionConfig>;
   generation?: Partial<GenerationConfig>;
   phases?: PhaseConfig[];
+  pacing?: { beats?: Partial<Record<BeatName, BeatConfig>> };
+  density?: Partial<DensityConfig>;
+  prediction?: Partial<PredictionConfig>;
   input?: Partial<InputConfig>;
 };
+
+export const BEAT_NAMES: readonly BeatName[] = ['flow', 'burst', 'choice', 'breather'];
 
 function deepFreeze<T>(obj: T): T {
   if (obj && typeof obj === 'object' && !Object.isFrozen(obj)) {
@@ -213,7 +279,30 @@ export function validateConfig(c: GameConfig): string[] {
     if (ph.spawnIntervalMs[0] <= 0 || ph.spawnIntervalMs[1] < ph.spawnIntervalMs[0]) e.push(`Phase ${ph.name}: invalid spawn interval`);
     const names = Object.keys(ph.patterns) as PatternName[];
     if (!names.some((n) => (ph.patterns[n] ?? 0) > 0 && g.patterns[n])) e.push(`Phase ${ph.name}: needs at least one pattern`);
+    if (ph.beats?.some((b) => !BEAT_NAMES.includes(b))) e.push(`Phase ${ph.name}: unknown beat`);
+    if (ph.density && !(ph.density[0] >= 0 && ph.density[1] > ph.density[0])) e.push(`Phase ${ph.name}: the density band must rise from low to high`);
   });
+  for (const name of BEAT_NAMES) {
+    const b = c.pacing.beats[name];
+    if (!b) {
+      e.push(`Beat ${name} is missing`);
+      continue;
+    }
+    if (!(b.durationMs[0] > 0 && b.durationMs[1] >= b.durationMs[0])) e.push(`Beat ${name}: invalid duration`);
+    pos(b.intervalScale, `Beat ${name} interval scale`);
+    if (!Number.isInteger(b.minTargetsShift) || !Number.isInteger(b.maxTargetsShift) || b.maxTargetsShift > 0)
+      e.push(`Beat ${name}: population shifts must be whole numbers and cannot raise the ceiling`);
+    if (Object.keys(b.next).some((n) => !BEAT_NAMES.includes(n as BeatName))) e.push(`Beat ${name}: unknown transition`);
+  }
+  pos(c.density.smoothingMs, 'Density smoothing time');
+  if (!(c.density.fillIntervalScale > 0 && c.density.fillIntervalScale <= 1)) e.push('Density fill scale must be between 0 and 1');
+  nonNeg(c.density.minDwellMs, 'Density dwell time');
+  const pr = c.prediction;
+  if (!Number.isInteger(pr.lookaheadDepth) || pr.lookaheadDepth < 1 || pr.lookaheadDepth > 4) e.push('Lookahead depth must be 1 to 4');
+  if (!Number.isInteger(pr.beamWidth) || pr.beamWidth < 1) e.push('Beam width must be at least 1');
+  if (!Number.isInteger(pr.maxEvaluations) || pr.maxEvaluations < 1) e.push('Lookahead budget must be at least 1');
+  nonNeg(pr.minWindowMs, 'Lookahead minimum window');
+  nonNeg(pr.minReactionMs, 'Lookahead reaction time');
   return e;
 }
 
@@ -225,6 +314,9 @@ export function createConfig(o: ConfigOverrides = {}): GameConfig {
     precision: { ...DEFAULT_CONFIG.precision, ...o.precision },
     generation: { ...DEFAULT_CONFIG.generation, ...o.generation },
     phases: o.phases ?? DEFAULT_CONFIG.phases,
+    pacing: { beats: { ...DEFAULT_CONFIG.pacing.beats, ...o.pacing?.beats } },
+    density: { ...DEFAULT_CONFIG.density, ...o.density },
+    prediction: { ...DEFAULT_CONFIG.prediction, ...o.prediction },
     input: { ...DEFAULT_CONFIG.input, ...o.input },
   });
   const errors = validateConfig(merged);

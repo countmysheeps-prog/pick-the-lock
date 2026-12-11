@@ -10,30 +10,36 @@
  * Ordering when events share a timestamp:
  *   1. Round end (a press at exactly the end time does not count)
  *   2. Target expiry (a target cannot be hit at the instant it expires)
- *   3. Spawn opportunity
- *   4. Player inputs, in arrival order
+ *   3. Pacing change (a new stage or beat)
+ *   4. Spawn opportunity
+ *   5. Player inputs, in arrival order
  * An input stamped earlier than the core's current time is treated as happening now.
  *
  * Time is milliseconds of elapsed gameplay, starting at 0.
  */
 import { signedDelta, type Direction } from './angles';
-import { phaseIndexAt, type GameConfig, type PhaseConfig } from './config';
+import { GAME_VERSION, GENERATOR_VERSION, type BeatName, type GameConfig, type PhaseConfig } from './config';
+import { DensityController, measureDensity, type DensityMetrics, type DensityPolicy } from './density';
 import { IntelligentDirector, type DecisionRecord, type DeferReason, type TargetDirector } from './director';
 import { needleAngle, needleSpeed, rebase, type NeedleState } from './needle';
+import { PacingDirector, type SpawnRules } from './pacing';
 import { initialWidthOf, lifetimeMs, widthAt, type Target } from './targets';
 
 export type Grade = 'good' | 'great' | 'perfect';
 
 export type GameEvent =
-  | { kind: 'spawn'; t: number; target: Target; decision: DecisionRecord | null }
+  | { kind: 'spawn'; t: number; target: Target; decision: DecisionRecord | null; policy: DensityPolicy }
   | { kind: 'defer'; t: number; reason: DeferReason }
   | { kind: 'expire'; t: number; target: Target }
-  | { kind: 'phase'; t: number; index: number; name: string }
+  | { kind: 'phase'; t: number; index: number; name: string } // a new stage of the progression
+  | { kind: 'beat'; t: number; beat: BeatName; stage: number; untilMs: number } // a new pacing beat
+  | { kind: 'policy'; t: number; policy: DensityPolicy; smoothed: number } // the density controller changed policy
   | {
       kind: 'hit';
       t: number;
       target: Target;
       angle: number;
+      dir: Direction; // direction of travel at the press, before the reversal
       angularError: number; // deg along travel; negative = early, positive = late
       timingErrorMs: number;
       normalizedError: number;
@@ -53,6 +59,7 @@ export type GameEvent =
       kind: 'miss';
       t: number;
       angle: number;
+      dir: Direction;
       /** The target the press was probably meant for, or null when none or several were plausible. */
       intendedTargetId: number | null;
       plausibleTargetIds: number[];
@@ -61,10 +68,12 @@ export type GameEvent =
       cooldownUntil: number;
       boosted: boolean;
       population: number;
+      score: number;
       remainingMs: number;
       phase: number;
     }
-  | { kind: 'blocked'; t: number } // press during cooldown: ignored, never queued
+  // A press during cooldown: ignored, never queued.
+  | { kind: 'blocked'; t: number; angle: number; dir: Direction; boosted: boolean; population: number; cooldownRemainingMs: number; phase: number }
   | { kind: 'boost'; t: number; on: boolean; angle: number }
   | { kind: 'gameover'; t: number };
 
@@ -109,8 +118,11 @@ export interface Summary extends Stats {
   hitsPerSecond: number;
   averagePopulation: number;
   timeRecoveryRatio: number; // time awarded / time elapsed
+  totalInputs: number; // every primary press, including ones ignored during cooldown
   seed: number;
   configVersion: string;
+  softwareVersion: string;
+  generatorVersion: string;
 }
 
 const ratio = (a: number, b: number) => (b ? a / b : 0);
@@ -137,6 +149,9 @@ export class GameCore {
   private populationSince = 0;
   private boostSince: number | null = null;
   private readonly director: TargetDirector;
+  private readonly pacing: PacingDirector;
+  private readonly densityControl: DensityController;
+  private rules: SpawnRules;
   private readonly stats: Stats = {
     hits: 0, yellowHits: 0, blueHits: 0, misses: 0, blockedPresses: 0, perfect: 0, great: 0, good: 0,
     longestStreak: 0, timeGainedMs: 0, normalHits: 0, normalMisses: 0, boostedHits: 0, boostedMisses: 0,
@@ -150,9 +165,12 @@ export class GameCore {
     this.config = config;
     this.seed = seed >>> 0;
     this.director = director ?? new IntelligentDirector(this.seed);
+    this.pacing = new PacingDirector(config, this.seed);
+    this.densityControl = new DensityController(config.density);
+    this.rules = this.pacing.rules();
     this.needle = { angle0: 0, t0: 0, dir: 1, boosted: false };
     this.endTime = config.core.startTimeMs;
-    this.run(0, []); // the first spawn opportunity is at t = 0
+    this.run(0, []); // the first stage, beat and spawn opportunity are all at t = 0
   }
 
   // ---- Pure queries (safe to call every frame; t should be >= now) ----
@@ -197,8 +215,38 @@ export class GameCore {
   get endsAt(): number {
     return this.endTime;
   }
+  /** The current stage of the progression, as written in the config. */
   get phase(): PhaseConfig {
     return this.config.phases[Math.max(0, this.phaseIndex)];
+  }
+  /** The spawn rules in force: the stage as adjusted by the current pacing beat. */
+  get spawnRules(): SpawnRules {
+    return this.rules;
+  }
+  get beat(): BeatName {
+    return this.rules.beat;
+  }
+  get beatEndsAt(): number {
+    return this.pacing.beatEnd;
+  }
+  get densityPolicy(): DensityPolicy {
+    return this.densityControl.policy;
+  }
+  get smoothedDensity(): number {
+    return this.densityControl.smoothed;
+  }
+  get cooldownUntil(): number {
+    return this._cooldownUntil;
+  }
+  /** Time of the next internal event (an expiry, a spawn opportunity or a pacing change). */
+  get nextEventAt(): number {
+    let next = Math.min(this.nextSpawnTime, this.pacing.nextChangeAt, this.endTime);
+    for (const target of this.active) next = Math.min(next, target.expireTime);
+    return next;
+  }
+  /** The dial as the player can use it at time t (t should be >= now). */
+  densityAt(t: number): DensityMetrics {
+    return measureDensity(this.active, { angle: this.angleAt(t), dir: this.needle.dir, t }, this.config.core, this.endTime);
   }
   get nextSpawnAt(): number {
     return this.nextSpawnTime;
@@ -217,16 +265,16 @@ export class GameCore {
     if (t - this.lastPressTime < this.config.input.debounceMs) return out;
     this.lastPressTime = t;
 
-    if (t < this._cooldownUntil) {
-      this.stats.blockedPresses++;
-      return this.emit(out, { kind: 'blocked', t });
-    }
-
     const { core, precision } = this.config;
     const angle = needleAngle(this.needle, t, core);
     const dir = this.needle.dir;
     const boosted = this.needle.boosted;
     const population = this.active.length;
+
+    if (t < this._cooldownUntil) {
+      this.stats.blockedPresses++;
+      return this.emit(out, { kind: 'blocked', t, angle, dir, boosted, population, cooldownRemainingMs: this._cooldownUntil - t, phase: this.phaseIndex });
+    }
 
     // Evaluate every active target at its own current width. Best = smallest normalized
     // error, ties to the lowest id (the oldest target).
@@ -251,6 +299,7 @@ export class GameCore {
         kind: 'miss',
         t,
         angle,
+        dir,
         intendedTargetId: plausible.length === 1 ? plausible[0] : null,
         plausibleTargetIds: plausible,
         angularError: best?.angularError ?? null,
@@ -258,6 +307,7 @@ export class GameCore {
         cooldownUntil: this._cooldownUntil,
         boosted,
         population,
+        score: this._score,
         remainingMs: this.endTime - t,
         phase: this.phaseIndex,
       });
@@ -306,6 +356,7 @@ export class GameCore {
       t,
       target,
       angle,
+      dir,
       angularError: best.angularError,
       timingErrorMs,
       normalizedError: best.normalizedError,
@@ -321,6 +372,7 @@ export class GameCore {
       remainingMs: this.endTime - t,
       phase: this.phaseIndex,
     });
+    this.sampleDensity(t);
     this.refillIfLow(t);
     return out;
   }
@@ -364,8 +416,11 @@ export class GameCore {
       hitsPerSecond: ratio(s.hits, seconds),
       averagePopulation: ratio(s.populationMsSum + this.active.length * (this._now - this.populationSince), durationMs),
       timeRecoveryRatio: ratio(s.timeGainedMs, durationMs),
+      totalInputs: s.hits + s.misses + s.blockedPresses,
       seed: this.seed,
       configVersion: this.config.version,
+      softwareVersion: GAME_VERSION,
+      generatorVersion: GENERATOR_VERSION,
     };
   }
 
@@ -384,15 +439,19 @@ export class GameCore {
         if (!expiring || target.expireTime < expiring.expireTime) expiring = target;
       }
       const expireAt = expiring ? expiring.expireTime : Infinity;
-      const next = Math.min(expireAt, this.nextSpawnTime);
+      const pacingAt = this.pacing.nextChangeAt;
+      const next = Math.min(expireAt, pacingAt, this.nextSpawnTime);
       if (next > t || next >= this.endTime) break;
       this._now = next;
-      if (expireAt <= this.nextSpawnTime) {
+      if (expireAt <= Math.min(pacingAt, this.nextSpawnTime)) {
         this.retire(expiring!, 'expired', next);
         if (expiring!.type === 'blue') this.stats.expiredBlue++;
         else this.stats.expiredYellow++;
         this.emit(out, { kind: 'expire', t: next, target: expiring! });
+        this.sampleDensity(next);
         this.refillIfLow(next);
+      } else if (pacingAt <= this.nextSpawnTime) {
+        this.pacingChange(out);
       } else {
         this.spawnOpportunity(next, out);
       }
@@ -411,13 +470,34 @@ export class GameCore {
     return true;
   }
 
+  /** A stage starts or a beat ends: exact-time events, independent of spawning and of the player. */
+  private pacingChange(out: GameEvent[]): void {
+    const change = this.pacing.step();
+    this.rules = this.pacing.rules();
+    if (change.stageChanged) {
+      this.phaseIndex = change.stage;
+      this.emit(out, { kind: 'phase', t: change.t, index: change.stage, name: this.config.phases[change.stage].name });
+    }
+    if (change.beatChanged) this.emit(out, { kind: 'beat', t: change.t, beat: change.beat, stage: change.stage, untilMs: change.untilMs });
+    this.refillIfLow(change.t);
+  }
+
+  /** Feed the density controller. Called only at game events, so it cannot depend on the frame rate. */
+  private sampleDensity(t: number): void {
+    const m = measureDensity(this.active, { angle: needleAngle(this.needle, t, this.config.core), dir: this.needle.dir, t }, this.config.core, this.endTime);
+    this.densityControl.sample(t, m.effective);
+  }
+
   private spawnOpportunity(t: number, out: GameEvent[]): void {
     const g = this.config.generation;
-    const index = phaseIndexAt(this.config, t);
-    if (index !== this.phaseIndex) {
-      this.phaseIndex = index;
-      this.emit(out, { kind: 'phase', t, index, name: this.config.phases[index].name });
+    const index = this.phaseIndex;
+    this.sampleDensity(t);
+    if (this.densityControl.decide(t, this.rules.density)) {
+      this.emit(out, { kind: 'policy', t, policy: this.densityControl.policy, smoothed: this.densityControl.smoothed });
     }
+    const scale = this.densityControl.intervalScale;
+    const [lo, hi] = this.rules.spawnIntervalMs;
+    const rules: SpawnRules = scale === 1 ? this.rules : { ...this.rules, spawnIntervalMs: [lo * scale, hi * scale] };
     const decision = this.director.decide({
       t,
       needleAngle: needleAngle(this.needle, t, this.config.core),
@@ -434,7 +514,7 @@ export class GameCore {
         expireTime: x.expireTime,
       })),
       phaseIndex: index,
-      phase: this.config.phases[index],
+      phase: rules,
       config: this.config,
     });
     if (decision.kind === 'defer') {
@@ -456,7 +536,9 @@ export class GameCore {
       expireTime: t + lifetimeMs(initialWidth, core),
       pattern: decision.spec.pattern,
       phase: index,
+      beat: this.rules.beat,
       needleAngleAtSpawn: needleAngle(this.needle, t, core),
+      needleDirAtSpawn: this.needle.dir,
       state: 'active',
       endTime: null,
     };
@@ -466,7 +548,7 @@ export class GameCore {
     else this.stats.spawnedYellow++;
     this.stats.maxPopulation = Math.max(this.stats.maxPopulation, this.active.length);
     this.nextSpawnTime = t + Math.max(g.minSpawnGapMs, decision.nextDelayMs);
-    this.emit(out, { kind: 'spawn', t, target, decision: decision.record });
+    this.emit(out, { kind: 'spawn', t, target, decision: decision.record, policy: this.densityControl.policy });
     this.refillIfLow(t);
   }
 
@@ -479,8 +561,7 @@ export class GameCore {
 
   /** Scheduler trigger: when the dial is emptier than the phase wants, bring the next spawn forward. */
   private refillIfLow(t: number): void {
-    const phase = this.config.phases[Math.max(0, this.phaseIndex)];
-    if (this.active.length < phase.minTargets) {
+    if (this.active.length < this.rules.minTargets) {
       this.nextSpawnTime = Math.min(this.nextSpawnTime, t + Math.max(this.config.generation.minSpawnGapMs, this.config.generation.refillDelayMs));
     }
   }

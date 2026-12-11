@@ -7,11 +7,13 @@
  *
  * It decides only where, when and what the next target is. It cannot touch speeds,
  * existing targets, hit detection or scoring, and it never looks at player performance.
+ * The rules it is given (`ctx.phase`) are the stage's rules as adjusted by the pacing beat
+ * and the density policy; the director itself knows nothing about either.
  * Cost per decision: O(candidates x targets), about 24 x 5.
  */
 import { directedDistance, norm360, separation, type Direction } from './angles';
-import type { GameConfig, PatternName, PhaseConfig } from './config';
-import { arrival } from './lookahead';
+import type { GameConfig, PatternName, PhaseConfig, ScoringWeights } from './config';
+import { arrival, pairOrder, type PlayTarget } from './lookahead';
 import { coveredDegrees, freeSegments, pointAt, totalLength, type Arc } from './occupancy';
 import { stream, type Rng } from './rng';
 import { initialWidthOf, lifetimeMs, type TargetType } from './targets';
@@ -46,6 +48,8 @@ export interface SpawnSpec {
   pattern: PatternName | 'scripted';
 }
 
+export type ScoreName = keyof ScoringWeights;
+
 /** An auditable record of how a target was chosen. */
 export interface DecisionRecord {
   pattern: PatternName | 'scripted';
@@ -53,11 +57,19 @@ export interface DecisionRecord {
   preferredDistance: number;
   candidates: number;
   rejected: number;
+  /** Why candidates were rejected: the needle cannot get there in time, or the window on arrival is too small. */
+  rejectedUnreachable: number;
+  rejectedWindow: number;
   utility: number;
   bestUtility: number;
+  /** The chosen candidate's raw scores, 0 to 1, before weighting. */
+  scores: Record<ScoreName, number>;
+  /** The best few candidates considered, best first. */
+  shortlist: { center: number; utility: number }[];
   travelDistance: number; // directed, ahead of the needle
   normalArrivalMs: number;
   boostedArrivalMs: number;
+  nextDelayMs: number; // the spawn interval chosen for the next opportunity
 }
 
 export type Decision =
@@ -127,16 +139,25 @@ export class IntelligentDirector implements TargetDirector {
 
     const life = lifetimeMs(width, config.core);
     const deadline = ctx.t + ctx.remainingMs;
-    const scored: { center: number; utility: number; travel: number; normalMs: number; boostedMs: number }[] = [];
-    let rejected = 0;
-    const w = g.weights;
+    const scored: { center: number; utility: number; travel: number; normalMs: number; boostedMs: number; scores: Record<ScoreName, number> }[] = [];
+    let rejectedUnreachable = 0;
+    let rejectedWindow = 0;
+    // The pattern in play can lean on some scores more than others.
+    const w = { ...g.weights };
+    for (const key of Object.keys(pattern.emphasis ?? {}) as ScoreName[]) w[key] *= pattern.emphasis![key]!;
+    const needle = { angle: ctx.needleAngle, dir: ctx.dir, t: ctx.t };
+    const order = { deadline, minWindowMs: g.minArrivalWindowMs, minReactionMs: config.prediction.minReactionMs };
     for (let i = 0; i < g.candidateCount; i++) {
       const center = pointAt(free, this.positions.next());
-      const shape = { center, spawnTime: ctx.t, initialWidth: width, shrinkRate: config.core.shrinkRate, expireTime: ctx.t + life };
+      const shape: PlayTarget = { id: -1, type, center, spawnTime: ctx.t, initialWidth: width, shrinkRate: config.core.shrinkRate, expireTime: ctx.t + life };
       // Hard rule: a player at normal speed must be able to reach it with a usable window.
       const normal = arrival(shape, ctx.needleAngle, ctx.dir, config.core.normalSpeed, ctx.t, deadline);
-      if (!normal.reachable || normal.windowMs < g.minArrivalWindowMs) {
-        rejected++;
+      if (!normal.reachable) {
+        rejectedUnreachable++;
+        continue;
+      }
+      if (normal.windowMs < g.minArrivalWindowMs) {
+        rejectedWindow++;
         continue;
       }
       const boosted = arrival(shape, ctx.needleAngle, ctx.dir, config.core.boostedSpeed, ctx.t, deadline);
@@ -146,14 +167,20 @@ export class IntelligentDirector implements TargetDirector {
       const pacing = 1 - clamp01(Math.abs(refDistance - preferred) / 120);
       const variety = this.recentCenters.length ? clamp01(Math.min(...this.recentCenters.map((c) => separation(c, center))) / 90) : 0.5;
       const spread = targets.length ? clamp01(Math.min(...targets.map((x) => separation(x.center, center))) / 90) : 0.5;
-      // Strategic depth: arrives at a clearly different moment from what is already on the dial.
+      // Strategic depth: with a target already on the dial, does the order of play matter?
+      // Skipped when the weight is zero, so it costs nothing where it is not wanted.
       let strategic = 0.5;
-      if (targets.length) {
-        const gaps = targets.map((x) => {
-          const a = arrival(x, ctx.needleAngle, ctx.dir, config.core.normalSpeed, ctx.t, deadline);
-          return a.reachable ? Math.abs(a.entryTime - normal.entryTime) : 1000;
-        });
-        strategic = clamp01(Math.min(...gaps) / 500);
+      if (targets.length && w.strategic !== 0) {
+        strategic = 0;
+        for (const x of targets) {
+          const { ab, ba } = pairOrder(shape, x, needle, config.core, order);
+          let value: number;
+          if (ab !== null && ba !== null) value = 0.3 + 0.5 * clamp01(Math.abs(ab - ba) / 800); // both orders work; one is quicker
+          else if (ab !== null || ba !== null) value = 0.8; // only one order collects both
+          else value = arrival(x, ctx.needleAngle, ctx.dir, config.core.normalSpeed, ctx.t, deadline).reachable ? 0.6 : 0; // either-or
+          if (value > 0 && x.type !== type) value += 0.2; // points now, or time
+          strategic = Math.max(strategic, Math.min(1, value));
+        }
       }
       const boost = clamp01((normal.entryTime - boosted.entryTime) / 600);
       const last = this.recentDistances[this.recentDistances.length - 1];
@@ -165,12 +192,14 @@ export class IntelligentDirector implements TargetDirector {
         travel,
         normalMs: normal.entryTime - ctx.t,
         boostedMs: boosted.entryTime - ctx.t,
+        scores: { pacing, variety, spread, strategic, boost, repetition, congestion },
         utility:
           w.pacing * pacing + w.variety * variety + w.spread * spread + w.strategic * strategic + w.boost * boost -
           w.repetition * repetition - w.congestion * congestion,
       });
     }
     if (!scored.length) return defer('unreachable');
+    const rejected = rejectedUnreachable + rejectedWindow;
 
     // Weighted selection: better candidates are likelier, but the best is not always chosen.
     const best = Math.max(...scored.map((s) => s.utility));
@@ -194,21 +223,27 @@ export class IntelligentDirector implements TargetDirector {
     if (this.recentDistances.length > g.historySize) this.recentDistances.shift();
 
     const [lo, hi] = phase.spawnIntervalMs;
+    const nextDelayMs = this.schedule.range(lo, hi) * pattern.intervalScale;
     return {
       kind: 'spawn',
       spec: { type, center: chosen.center, pattern: patternName },
-      nextDelayMs: this.schedule.range(lo, hi) * pattern.intervalScale,
+      nextDelayMs,
       record: {
         pattern: patternName,
         patternStep: step,
         preferredDistance: preferred,
         candidates: g.candidateCount,
         rejected,
+        rejectedUnreachable,
+        rejectedWindow,
         utility: chosen.utility,
         bestUtility: best,
+        scores: chosen.scores,
+        shortlist: [...scored].sort((a, b) => b.utility - a.utility).slice(0, 3).map((c) => ({ center: c.center, utility: c.utility })),
         travelDistance: chosen.travel,
         normalArrivalMs: chosen.normalMs,
         boostedArrivalMs: chosen.boostedMs,
+        nextDelayMs,
       },
     };
   }

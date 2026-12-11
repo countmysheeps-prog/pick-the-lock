@@ -2,7 +2,8 @@
  * TargetLifecycleManager — each target has its own birth time and shrinks by its own age.
  * Geometry and reward-relevant fields are readonly from the moment a target appears.
  */
-import type { CoreConfig, PatternName } from './config';
+import type { Direction } from './angles';
+import type { BeatName, CoreConfig, PatternName } from './config';
 
 export type TargetType = 'yellow' | 'blue';
 export type TargetState = 'active' | 'hit' | 'expired' | 'gameover';
@@ -16,8 +17,10 @@ export interface Target {
   readonly shrinkRate: number; // deg/s
   readonly expireTime: number; // ms; Infinity when the shrink rate is 0
   readonly pattern: PatternName | 'scripted';
-  readonly phase: number; // phase index at generation
+  readonly phase: number; // stage index at generation
+  readonly beat: BeatName; // pacing beat at generation
   readonly needleAngleAtSpawn: number;
+  readonly needleDirAtSpawn: Direction;
   state: TargetState;
   endTime: number | null; // when it was hit, expired or removed
 }

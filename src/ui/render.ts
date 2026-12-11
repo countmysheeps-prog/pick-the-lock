@@ -44,12 +44,26 @@ interface Ghost {
   expired: boolean;
 }
 
+/** Developer-only drawing: what the lookahead predicts, laid over the dial. */
+export interface DebugOverlay {
+  /** One label per target, e.g. its id and seconds of life left. */
+  labels: { center: number; text: string; color: string }[];
+  /** Where the needle will be over the next moment if nothing is pressed. */
+  sweep: { from: number; degrees: number } | null;
+  /** The best predicted route: each leg runs from one press to the next. */
+  legs: { from: number; to: number; dir: 1 | -1; boosted: boolean }[];
+}
+
 export interface Frame {
   game: GameCore | null;
   t: number; // gameplay ms
   countdown: string | null;
   bottomInset: number;
+  /** Space kept clear on the left (the developer dashboard), in CSS pixels. */
+  leftInset?: number;
   showHud: boolean;
+  banner?: string | null; // e.g. PAUSED or REPLAY
+  debug?: DebugOverlay | null;
 }
 
 export class Renderer {
@@ -85,7 +99,7 @@ export class Renderer {
     this.spawnedAt.clear();
   }
 
-  private layout(bottomInset: number): void {
+  private layout(bottomInset: number, leftInset: number): void {
     const dpr = Math.min(window.devicePixelRatio || 1, 3);
     const w = window.innerWidth;
     const h = window.innerHeight;
@@ -98,9 +112,10 @@ export class Renderer {
     this.h = h;
     const top = 96;
     const availH = h - top - bottomInset - 24;
-    this.R = Math.max(60, Math.min(w * 0.4, availH * 0.44, 300));
+    const availW = w - leftInset;
+    this.R = Math.max(60, Math.min(availW * 0.4, availH * 0.44, 300));
     this.thick = this.R * 0.14;
-    this.cx = w / 2;
+    this.cx = leftInset + availW / 2;
     this.cy = top + availH / 2;
   }
 
@@ -155,7 +170,7 @@ export class Renderer {
   }
 
   draw(f: Frame, now: number): void {
-    this.layout(f.bottomInset);
+    this.layout(f.bottomInset, f.leftInset ?? 0);
     const { ctx, w, h } = this;
     ctx.clearRect(0, 0, w, h);
 
@@ -297,6 +312,8 @@ export class Renderer {
     }
     ctx.restore();
 
+    if (game && f.debug) this.debug(f.debug, game.direction);
+
     // Particles
     this.particles = this.particles.filter((p) => now - p.born < p.life);
     for (const p of this.particles) {
@@ -337,6 +354,63 @@ export class Renderer {
         ctx.fillText(`${game.combo} streak`, this.cx, 80);
       }
     }
+    if (f.banner) {
+      ctx.fillStyle = COL.blue;
+      ctx.font = `700 12px ${FONT}`;
+      ctx.fillText(f.banner, this.cx, h - f.bottomInset - 18);
+    }
+  }
+
+  /** Developer overlay: predicted needle path, the best route and target labels. */
+  private debug(d: DebugOverlay, dir: 1 | -1): void {
+    const { ctx, R, thick } = this;
+    const DEV = '#9fe870';
+    const sweepArc = (from: number, degrees: number, way: 1 | -1, radius: number) => {
+      const a0 = (from - 90) * RAD;
+      const a1 = (from + way * degrees - 90) * RAD;
+      ctx.beginPath();
+      ctx.arc(this.cx, this.cy, radius, a0, a1, way === -1);
+      ctx.stroke();
+    };
+    ctx.save();
+    ctx.lineCap = 'butt';
+    if (d.sweep) {
+      ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([3, 5]);
+      sweepArc(d.sweep.from, d.sweep.degrees, dir, R - thick * 0.5 - 6);
+      ctx.setLineDash([]);
+    }
+    // Each leg sits on its own ring, so reversals are easy to follow.
+    d.legs.forEach((leg, i) => {
+      const radius = R - thick * 0.5 - 14 - i * 9;
+      const degrees = ((leg.to - leg.from) * leg.dir + 720) % 360;
+      ctx.strokeStyle = DEV;
+      ctx.globalAlpha = 0.9 - i * 0.2;
+      ctx.lineWidth = leg.boosted ? 3 : 1.5;
+      sweepArc(leg.from, degrees, leg.dir, radius);
+      const [x, y] = this.point(leg.to, radius);
+      ctx.fillStyle = DEV;
+      ctx.beginPath();
+      ctx.arc(x, y, 7, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#06210a';
+      ctx.font = `800 10px ${FONT}`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(String(i + 1), x, y + 0.5);
+    });
+    ctx.globalAlpha = 1;
+    ctx.font = `600 10px ui-monospace, Menlo, Consolas, monospace`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    for (const label of d.labels) {
+      const [x, y] = this.point(label.center, R + thick * 0.5 + 34);
+      const half = ctx.measureText(label.text).width / 2 + 4;
+      ctx.fillStyle = label.color;
+      ctx.fillText(label.text, Math.max(half, Math.min(this.w - half, x)), y);
+    }
+    ctx.restore();
   }
 
   private arc(center: number, width: number, radius: number, lineWidth: number, color: string, blur: number): void {
