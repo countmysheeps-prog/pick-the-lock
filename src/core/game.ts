@@ -21,11 +21,14 @@ import { signedDelta, type Direction } from './angles';
 import { GAME_VERSION, GENERATOR_VERSION, type BeatName, type GameConfig, type PhaseConfig } from './config';
 import { DensityController, measureDensity, type DensityMetrics, type DensityPolicy } from './density';
 import { IntelligentDirector, type DecisionRecord, type DeferReason, type TargetDirector } from './director';
-import { needleAngle, needleSpeed, rebase, type NeedleState } from './needle';
+import type { NeedleNow } from './lookahead';
+import { needleAngle, needleSpeed, rebase, slowdown, type NeedleState } from './needle';
 import { PacingDirector, type SpawnRules } from './pacing';
 import { initialWidthOf, lifetimeMs, widthAt, type Target } from './targets';
 
 export type Grade = 'good' | 'great' | 'perfect';
+/** How nearly a hit missed: 'hair' is the narrowest. Feedback only. */
+export type Closeness = 'clean' | 'close' | 'hair';
 
 export type GameEvent =
   | { kind: 'spawn'; t: number; target: Target; decision: DecisionRecord | null; policy: DensityPolicy }
@@ -43,6 +46,11 @@ export type GameEvent =
       angularError: number; // deg along travel; negative = early, positive = late
       timingErrorMs: number;
       normalizedError: number;
+      /** How much later (or earlier) the same press would have missed, in ms at the needle's speed. */
+      edgeMarginMs: number;
+      /** The edge that was nearly missed: 'leading' = pressed just after the needle came onto the target. */
+      edge: 'leading' | 'trailing';
+      closeness: Closeness;
       grade: Grade;
       points: number;
       timeAwardedMs: number;
@@ -86,6 +94,9 @@ export interface Stats {
   perfect: number;
   great: number;
   good: number;
+  closeCalls: number; // hits that only just landed (includes the ones by a hair)
+  hairHits: number;
+  closestMarginMs: number | null; // the narrowest hit of the round
   longestStreak: number;
   timeGainedMs: number;
   normalHits: number;
@@ -154,6 +165,7 @@ export class GameCore {
   private rules: SpawnRules;
   private readonly stats: Stats = {
     hits: 0, yellowHits: 0, blueHits: 0, misses: 0, blockedPresses: 0, perfect: 0, great: 0, good: 0,
+    closeCalls: 0, hairHits: 0, closestMarginMs: null,
     longestStreak: 0, timeGainedMs: 0, normalHits: 0, normalMisses: 0, boostedHits: 0, boostedMisses: 0,
     spawnedYellow: 0, spawnedBlue: 0, expiredYellow: 0, expiredBlue: 0, deferrals: 0, maxPopulation: 0,
     populationMsSum: 0, boostMs: 0, sumAbsTimingErrorMs: 0, sumSignedTimingErrorMs: 0, sumSqTimingErrorMs: 0,
@@ -168,7 +180,7 @@ export class GameCore {
     this.pacing = new PacingDirector(config, this.seed);
     this.densityControl = new DensityController(config.density);
     this.rules = this.pacing.rules();
-    this.needle = { angle0: 0, t0: 0, dir: 1, boosted: false };
+    this.needle = { angle0: 0, t0: 0, dir: 1, boosted: false, crawlStart: null };
     this.endTime = config.core.startTimeMs;
     this.run(0, []); // the first stage, beat and spawn opportunity are all at t = 0
   }
@@ -177,6 +189,15 @@ export class GameCore {
 
   angleAt(t: number): number {
     return needleAngle(this.needle, this.clampToEnd(t), this.config.core);
+  }
+  /** The needle as the prediction code wants it: angle, direction, and any crawl still in progress. */
+  needleAt(t: number): NeedleNow {
+    t = this.clampToEnd(t);
+    return { angle: needleAngle(this.needle, t, this.config.core), dir: this.needle.dir, t, slow: slowdown(this.needle, t, this.config.core) };
+  }
+  /** True while the needle is crawling after a miss. */
+  crawlingAt(t: number): boolean {
+    return !this._over && slowdown(this.needle, t, this.config.core) !== null;
   }
   widthOf(target: Target, t: number): number {
     return widthAt(target, this.clampToEnd(t));
@@ -246,7 +267,7 @@ export class GameCore {
   }
   /** The dial as the player can use it at time t (t should be >= now). */
   densityAt(t: number): DensityMetrics {
-    return measureDensity(this.active, { angle: this.angleAt(t), dir: this.needle.dir, t }, this.config.core, this.endTime);
+    return measureDensity(this.active, this.needleAt(t), this.config.core, this.endTime);
   }
   get nextSpawnAt(): number {
     return this.nextSpawnTime;
@@ -292,6 +313,7 @@ export class GameCore {
     if (!best || best.normalizedError > 1) {
       this._combo = 0;
       this._cooldownUntil = t + core.missCooldownMs;
+      if (core.missCrawlMs > 0) this.needle = rebase(this.needle, t, core, { crawl: true });
       this.stats.misses++;
       if (boosted) this.stats.boostedMisses++;
       else this.stats.normalMisses++;
@@ -330,7 +352,11 @@ export class GameCore {
       if (core.maxSessionMs > 0) capped = Math.min(capped, core.maxSessionMs);
       timeAwardedMs = Math.max(0, capped - this.endTime);
     }
-    const timingErrorMs = (best.angularError / needleSpeed(this.needle, core)) * 1000;
+    const speed = needleSpeed(this.needle, core);
+    const timingErrorMs = (best.angularError / speed) * 1000;
+    const edgeMarginMs = ((best.width / 2 - Math.abs(best.angularError)) / speed) * 1000;
+    const { closeCall } = this.config;
+    const closeness: Closeness = !closeCall.enabled ? 'clean' : edgeMarginMs <= closeCall.hairMs ? 'hair' : edgeMarginMs <= closeCall.closeMs ? 'close' : 'clean';
 
     this._score += points;
     this.endTime += timeAwardedMs;
@@ -345,6 +371,9 @@ export class GameCore {
     if (boosted) s.boostedHits++;
     else s.normalHits++;
     s[grade]++;
+    if (closeness !== 'clean') s.closeCalls++;
+    if (closeness === 'hair') s.hairHits++;
+    s.closestMarginMs = Math.min(s.closestMarginMs ?? Infinity, edgeMarginMs);
     s.longestStreak = Math.max(s.longestStreak, this._combo);
     s.timeGainedMs += timeAwardedMs;
     s.sumAbsTimingErrorMs += Math.abs(timingErrorMs);
@@ -360,6 +389,9 @@ export class GameCore {
       angularError: best.angularError,
       timingErrorMs,
       normalizedError: best.normalizedError,
+      edgeMarginMs,
+      edge: best.angularError < 0 ? 'leading' : 'trailing',
+      closeness,
       grade,
       points,
       timeAwardedMs,
@@ -484,7 +516,7 @@ export class GameCore {
 
   /** Feed the density controller. Called only at game events, so it cannot depend on the frame rate. */
   private sampleDensity(t: number): void {
-    const m = measureDensity(this.active, { angle: needleAngle(this.needle, t, this.config.core), dir: this.needle.dir, t }, this.config.core, this.endTime);
+    const m = measureDensity(this.active, this.needleAt(t), this.config.core, this.endTime);
     this.densityControl.sample(t, m.effective);
   }
 
@@ -492,7 +524,7 @@ export class GameCore {
     const g = this.config.generation;
     const index = this.phaseIndex;
     this.sampleDensity(t);
-    if (this.densityControl.decide(t, this.rules.density)) {
+    if (this.densityControl.decide(t, this.config.density.enabled ? this.rules.density : undefined)) {
       this.emit(out, { kind: 'policy', t, policy: this.densityControl.policy, smoothed: this.densityControl.smoothed });
     }
     const scale = this.densityControl.intervalScale;
@@ -502,6 +534,7 @@ export class GameCore {
       t,
       needleAngle: needleAngle(this.needle, t, this.config.core),
       dir: this.needle.dir,
+      needleSlow: slowdown(this.needle, t, this.config.core),
       remainingMs: this.endTime - t,
       targets: this.active.map((x) => ({
         id: x.id,

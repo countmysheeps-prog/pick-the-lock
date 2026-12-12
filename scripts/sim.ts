@@ -18,7 +18,7 @@ console.log(`rule set: ${preset.label}`);
 const SESSIONS = 60;
 const bots = BOTS;
 
-console.log('bot'.padEnd(31), 'score  time(s) max(s)  accuracy  hits/s  recovery  avg pop  expired');
+console.log('bot'.padEnd(31), 'score  time(s) max(s)  accuracy  hits/s  recovery  avg pop  expired  close  by a hair');
 for (const bot of bots) {
   const rows: Summary[] = [];
   for (let seed = 1; seed <= SESSIONS; seed++) rows.push(botRound(config, seed, bot).game.summary());
@@ -34,5 +34,7 @@ for (const bot of bots) {
     avg((s) => s.timeRecoveryRatio).toFixed(2).padStart(9),
     avg((s) => s.averagePopulation).toFixed(2).padStart(8),
     `${((avg((s) => s.expiredYellow + s.expiredBlue) / spawned) * 100).toFixed(0)}%`.padStart(8),
+    `${((avg((s) => s.closeCalls) / avg((s) => s.hits)) * 100).toFixed(0)}%`.padStart(6),
+    `${((avg((s) => s.hairHits) / avg((s) => s.hits)) * 100).toFixed(0)}%`.padStart(10),
   );
 }

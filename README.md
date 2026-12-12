@@ -2,14 +2,21 @@
 
 A skill-based arcade timing game. A needle sweeps around a dial while targets appear, shrink and vanish on their own. Press to hit a target as the needle crosses it; every hit flips the needle's direction, and blue targets add time.
 
-**Status:** V2, Milestones 1–5 done; 6 (simulation and balancing) and 7 (game feel) remain. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design, the maths, simulation numbers and what remains. V1 is kept on the `v1` branch.
+**Status:** V2, Milestones 1–5 done; 6 (simulation and balancing) and 7 (game feel) remain, apart from the miss crawl and close-call feedback, which are in. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design, the maths, simulation numbers and what remains. V1 is kept on the `v1` branch.
 
 ## Rule sets
 
 The menu offers two rule sets. Either can be fine-tuned under Game settings.
 
 - **V2 default** — wide targets, a fast needle, and a director that places targets in readable patterns.
-- **Reference footage** — every value measured from recorded footage of the game this project is modelled on: a 127.5°/s needle, 22.7° targets that last 3.8 s, up to six on the dial, three in ten blue, placed at random. See section 12 of the architecture document.
+- **Reference footage** — every value measured from recorded footage of the game this project is modelled on: a 127.5°/s needle, 22.7° targets that last 3.8 s, up to six on the dial, three in ten blue, placed at random, and a needle that stops and crawls for 0.7 s after a miss. See sections 12 and 17 of the architecture document.
+
+Two switches sit under the numbers in Game settings:
+
+- **Needle crawls after a miss** — on in Reference footage, off in V2 default.
+- **Density controller** — on in V2 default; switch it off to play with the stage and beat spawn timing alone. The Reference footage rule set does not use it.
+
+A hit that only just lands is marked CLOSE (within 20 ms of missing) or BY A HAIR (within 8 ms). It is feedback only and scores nothing extra.
 
 ## Controls
 

@@ -13,7 +13,8 @@
  */
 import { directedDistance, norm360, separation, type Direction } from './angles';
 import type { GameConfig, PatternName, PhaseConfig, ScoringWeights } from './config';
-import { arrival, pairOrder, type PlayTarget } from './lookahead';
+import { arrival, launch, pairOrder, type NeedleNow, type PlayTarget } from './lookahead';
+import type { Slowdown } from './needle';
 import { coveredDegrees, freeSegments, pointAt, totalLength, type Arc } from './occupancy';
 import { stream, type Rng } from './rng';
 import { initialWidthOf, lifetimeMs, type TargetType } from './targets';
@@ -33,6 +34,11 @@ export interface DirectorContext {
   t: number;
   needleAngle: number;
   dir: Direction;
+  /**
+   * Set while the needle is crawling after a miss. The director uses it only to keep its
+   * promise that a new target can be reached: it sees where the needle will be, never why.
+   */
+  needleSlow: Slowdown | null;
   remainingMs: number;
   targets: readonly PlayfieldTarget[];
   phaseIndex: number;
@@ -145,13 +151,16 @@ export class IntelligentDirector implements TargetDirector {
     // The pattern in play can lean on some scores more than others.
     const w = { ...g.weights };
     for (const key of Object.keys(pattern.emphasis ?? {}) as ScoreName[]) w[key] *= pattern.emphasis![key]!;
-    const needle = { angle: ctx.needleAngle, dir: ctx.dir, t: ctx.t };
+    const needle: NeedleNow = { angle: ctx.needleAngle, dir: ctx.dir, t: ctx.t, slow: ctx.needleSlow };
+    // Arrival times are counted from where the needle is next at full speed (here, unless it is crawling).
+    const atNormal = launch(needle, config.core.normalSpeed);
+    const atBoost = launch(needle, config.core.boostedSpeed);
     const order = { deadline, minWindowMs: g.minArrivalWindowMs, minReactionMs: config.prediction.minReactionMs };
     for (let i = 0; i < g.candidateCount; i++) {
       const center = pointAt(free, this.positions.next());
       const shape: PlayTarget = { id: -1, type, center, spawnTime: ctx.t, initialWidth: width, shrinkRate: config.core.shrinkRate, expireTime: ctx.t + life };
       // Hard rule: a player at normal speed must be able to reach it with a usable window.
-      const normal = arrival(shape, ctx.needleAngle, ctx.dir, config.core.normalSpeed, ctx.t, deadline);
+      const normal = arrival(shape, atNormal.angle, ctx.dir, config.core.normalSpeed, atNormal.t, deadline);
       if (!normal.reachable) {
         rejectedUnreachable++;
         continue;
@@ -160,7 +169,7 @@ export class IntelligentDirector implements TargetDirector {
         rejectedWindow++;
         continue;
       }
-      const boosted = arrival(shape, ctx.needleAngle, ctx.dir, config.core.boostedSpeed, ctx.t, deadline);
+      const boosted = arrival(shape, atBoost.angle, ctx.dir, config.core.boostedSpeed, atBoost.t, deadline);
       const travel = directedDistance(ctx.needleAngle, center, ctx.dir);
       const refDistance = directedDistance(ctx.needleAngle, center, refDir);
 
@@ -177,7 +186,7 @@ export class IntelligentDirector implements TargetDirector {
           let value: number;
           if (ab !== null && ba !== null) value = 0.3 + 0.5 * clamp01(Math.abs(ab - ba) / 800); // both orders work; one is quicker
           else if (ab !== null || ba !== null) value = 0.8; // only one order collects both
-          else value = arrival(x, ctx.needleAngle, ctx.dir, config.core.normalSpeed, ctx.t, deadline).reachable ? 0.6 : 0; // either-or
+          else value = arrival(x, atNormal.angle, ctx.dir, config.core.normalSpeed, atNormal.t, deadline).reachable ? 0.6 : 0; // either-or
           if (value > 0 && x.type !== type) value += 0.2; // points now, or time
           strategic = Math.max(strategic, Math.min(1, value));
         }

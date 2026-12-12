@@ -35,7 +35,8 @@ export const REFERENCE = {
   startTimeMs: 30_000,
   blueTimeMs: 1_500,
   pointsPerHit: 1_000, // flat: no bonus for colour, size, precision or streak
-  missStallMs: 700, // the needle crawls for about this long after a miss
+  missStallMs: 700, // after a miss the needle is red and slow for this long ...
+  missLostMs: 600, // ... and ends up this much travel behind: it covers 0.1 s of ground in 0.7 s
   maxTargets: 6, // never more than six on the dial
   blueBag: [3, 10] as const, // 67 of 219 spawns were blue (31%)
   spawnIntervalStartMs: 1_500, // gap between spawns at the start of a round ...
@@ -96,6 +97,8 @@ export const PRESETS: readonly Preset[] = [
         shrinkRate: REFERENCE.shrinkRate,
         expireWidth: 0,
         missCooldownMs: REFERENCE.missStallMs,
+        missCrawlMs: REFERENCE.missStallMs,
+        missCrawlLostMs: REFERENCE.missLostMs,
         yellowPoints: REFERENCE.pointsPerHit,
         bluePoints: REFERENCE.pointsPerHit,
         blueTimeMs: REFERENCE.blueTimeMs,
@@ -132,8 +135,17 @@ export function presetCore(id: PresetId): CoreConfig {
   return { ...DEFAULT_CONFIG.core, ...presetById(id).overrides.core };
 }
 
-/** A frozen config for a preset, with optional core edits applied on top. */
-export function presetConfig(id: PresetId, core: Partial<CoreConfig> = {}): GameConfig {
+/** A frozen config for a preset, with optional core edits and module switches applied on top. */
+export function presetConfig(
+  id: PresetId,
+  core: Partial<CoreConfig> = {},
+  extra: Pick<ConfigOverrides, 'density' | 'closeCall'> = {},
+): GameConfig {
   const { overrides } = presetById(id);
-  return createConfig({ ...overrides, core: { ...overrides.core, ...core } });
+  return createConfig({
+    ...overrides,
+    core: { ...overrides.core, ...core },
+    density: { ...overrides.density, ...extra.density },
+    closeCall: { ...overrides.closeCall, ...extra.closeCall },
+  });
 }

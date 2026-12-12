@@ -12,7 +12,7 @@
  */
 import type { Direction } from './angles';
 import type { CoreConfig, DensityConfig } from './config';
-import { arrival, type ShrinkingTarget } from './lookahead';
+import { arrival, launch, type NeedleNow, type ShrinkingTarget } from './lookahead';
 import { coveredDegrees, freeSegments } from './occupancy';
 import { widthAt, type TargetType } from './targets';
 
@@ -40,7 +40,7 @@ export interface DensityMetrics {
 
 export function measureDensity(
   targets: readonly (ShrinkingTarget & { type: TargetType })[],
-  needle: { angle: number; dir: Direction; t: number },
+  needle: NeedleNow,
   core: CoreConfig,
   deadline = Infinity,
 ): DensityMetrics {
@@ -48,6 +48,9 @@ export function measureDensity(
   const arcs = targets.map((x) => ({ center: x.center, half: widthAt(x, t) / 2 }));
   const covered = coveredDegrees(arcs);
   const back: Direction = needle.dir === 1 ? -1 : 1;
+  // A crawling needle is measured from where it gets back up to speed.
+  const atNormal = launch(needle, core.normalSpeed);
+  const atBoost = launch(needle, core.boostedSpeed);
   let reachable = 0;
   let reachableBoosted = 0;
   let afterReversal = 0;
@@ -55,14 +58,14 @@ export function measureDensity(
   let age = 0;
   let remaining = 0;
   for (const x of targets) {
-    const normal = arrival(x, needle.angle, needle.dir, core.normalSpeed, t, deadline);
+    const normal = arrival(x, atNormal.angle, needle.dir, core.normalSpeed, atNormal.t, deadline);
     if (normal.reachable) {
       reachable++;
       const fresh = (x.initialWidth / core.normalSpeed) * 1000;
       effective += Math.min(1, normal.windowMs / fresh);
     }
-    if (arrival(x, needle.angle, needle.dir, core.boostedSpeed, t, deadline).reachable) reachableBoosted++;
-    if (arrival(x, needle.angle, back, core.normalSpeed, t, deadline).reachable) afterReversal++;
+    if (arrival(x, atBoost.angle, needle.dir, core.boostedSpeed, atBoost.t, deadline).reachable) reachableBoosted++;
+    if (arrival(x, atNormal.angle, back, core.normalSpeed, atNormal.t, deadline).reachable) afterReversal++;
     age += t - x.spawnTime;
     remaining += Math.min(x.expireTime, deadline) - t;
   }

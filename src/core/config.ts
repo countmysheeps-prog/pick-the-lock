@@ -5,9 +5,9 @@
  * Every number here is provisional until tested by simulation and human play.
  */
 
-export const CONFIG_VERSION = '2.2.0';
-export const GAME_VERSION = '0.3.0';
-export const GENERATOR_VERSION = 'director-2.1';
+export const CONFIG_VERSION = '2.3.0';
+export const GAME_VERSION = '0.4.0';
+export const GENERATOR_VERSION = 'director-2.2';
 
 export interface CoreConfig {
   normalSpeed: number; // deg/s
@@ -18,6 +18,13 @@ export interface CoreConfig {
   shrinkRate: number; // deg per second of the target's own age
   expireWidth: number; // a target is removed when its width reaches this
   missCooldownMs: number;
+  /**
+   * Optional crawl after a miss: the needle stops, then creeps back up to speed over
+   * missCrawlMs, covering missCrawlLostMs less ground than it would have at full speed.
+   * 0 = off (the needle keeps its speed through the cooldown). Never longer than the cooldown.
+   */
+  missCrawlMs: number;
+  missCrawlLostMs: number;
   yellowPoints: number;
   bluePoints: number;
   blueTimeMs: number;
@@ -32,6 +39,17 @@ export interface PrecisionConfig {
   greatThreshold: number;
   perfectBonus: number;
   greatBonus: number;
+}
+
+/**
+ * Optional module: marks a hit that only just landed. The measure is time: how many
+ * milliseconds later (or earlier) the same press would have missed. Feedback only; it
+ * never changes points, time or any other outcome.
+ */
+export interface CloseCallConfig {
+  enabled: boolean;
+  closeMs: number; // a hit this near an edge is a close call
+  hairMs: number; // and this near is "by a hair"
 }
 
 export type PatternName = 'rapid' | 'sweep' | 'pingpong' | 'mixed' | 'choice';
@@ -114,6 +132,7 @@ export interface PacingConfig {
 }
 
 export interface DensityConfig {
+  enabled: boolean; // false = the controller stays off in every stage, whatever the bands say
   smoothingMs: number; // time constant of the smoothed opportunity estimate
   fillIntervalScale: number; // spawn interval multiplier while the dial is below its band
   minDwellMs: number; // a policy is kept at least this long (with the band, this is the hysteresis)
@@ -136,6 +155,7 @@ export interface GameConfig {
   version: string;
   core: CoreConfig;
   precision: PrecisionConfig;
+  closeCall: CloseCallConfig;
   generation: GenerationConfig;
   /** Transparent, predetermined progression: the same for every player. */
   phases: PhaseConfig[];
@@ -156,6 +176,8 @@ export const DEFAULT_CONFIG: GameConfig = {
     shrinkRate: 6,
     expireWidth: 0,
     missCooldownMs: 600,
+    missCrawlMs: 0,
+    missCrawlLostMs: 0,
     yellowPoints: 10,
     bluePoints: 10,
     blueTimeMs: 1_500,
@@ -169,6 +191,7 @@ export const DEFAULT_CONFIG: GameConfig = {
     perfectBonus: 0,
     greatBonus: 0,
   },
+  closeCall: { enabled: true, closeMs: 20, hairMs: 8 },
   generation: {
     candidateCount: 24,
     minSeparation: 8,
@@ -209,7 +232,7 @@ export const DEFAULT_CONFIG: GameConfig = {
       breather: { durationMs: [2500, 4000], intervalScale: 1.5, minTargetsShift: -1, maxTargetsShift: -1, patternBias: { sweep: 2, mixed: 1.5, rapid: 0.5, choice: 0.25 }, next: { flow: 1.5, choice: 1, burst: 0.5 } },
     },
   },
-  density: { smoothingMs: 1500, fillIntervalScale: 0.75, minDwellMs: 1000 },
+  density: { enabled: true, smoothingMs: 1500, fillIntervalScale: 0.75, minDwellMs: 1000 },
   prediction: { lookaheadDepth: 3, beamWidth: 6, maxEvaluations: 4000, minWindowMs: 40, minReactionMs: 120 },
   input: { latencyOffsetMs: 0, debounceMs: 20 },
 };
@@ -217,6 +240,7 @@ export const DEFAULT_CONFIG: GameConfig = {
 export type ConfigOverrides = {
   core?: Partial<CoreConfig>;
   precision?: Partial<PrecisionConfig>;
+  closeCall?: Partial<CloseCallConfig>;
   generation?: Partial<GenerationConfig>;
   phases?: PhaseConfig[];
   pacing?: { beats?: Partial<Record<BeatName, BeatConfig>> };
@@ -257,6 +281,11 @@ export function validateConfig(c: GameConfig): string[] {
   if (core.shrinkRate >= core.normalSpeed) e.push('Shrink rate must be far below the needle speed');
   nonNeg(core.expireWidth, 'Expiry width');
   nonNeg(core.missCooldownMs, 'Miss cooldown');
+  nonNeg(core.missCrawlMs, 'Miss crawl time');
+  nonNeg(core.missCrawlLostMs, 'Travel lost in the miss crawl');
+  // Inputs are locked for the whole crawl, so nothing can be hit, and no boost can be wasted, while the needle is slow.
+  if (core.missCrawlMs > core.missCooldownMs) e.push('The miss crawl cannot last longer than the miss cooldown');
+  if (core.missCrawlLostMs > core.missCrawlMs) e.push('The miss crawl cannot lose more travel than its own length');
   nonNeg(core.yellowPoints, 'Yellow points');
   nonNeg(core.bluePoints, 'Blue points');
   nonNeg(core.blueTimeMs, 'Blue time bonus');
@@ -265,6 +294,7 @@ export function validateConfig(c: GameConfig): string[] {
   if (core.maxSessionMs > 0 && core.maxSessionMs < core.startTimeMs) e.push('Session limit cannot be shorter than the starting time');
   if (!(p.perfectThreshold > 0 && p.perfectThreshold <= p.greatThreshold && p.greatThreshold <= 1))
     e.push('Precision thresholds must satisfy 0 < perfect <= great <= 1');
+  if (!(c.closeCall.hairMs >= 0 && c.closeCall.closeMs >= c.closeCall.hairMs)) e.push('Close-call thresholds must satisfy 0 <= hair <= close');
   if (!Number.isInteger(g.candidateCount) || g.candidateCount < 1) e.push('Candidate count must be at least 1');
   if (!Number.isInteger(g.blueBagSize) || g.blueBagSize < 1 || g.blueBagCount < 0 || g.blueBagCount > g.blueBagSize)
     e.push('Blue bag settings are invalid');
@@ -312,6 +342,7 @@ export function createConfig(o: ConfigOverrides = {}): GameConfig {
     version: CONFIG_VERSION,
     core: { ...DEFAULT_CONFIG.core, ...o.core },
     precision: { ...DEFAULT_CONFIG.precision, ...o.precision },
+    closeCall: { ...DEFAULT_CONFIG.closeCall, ...o.closeCall },
     generation: { ...DEFAULT_CONFIG.generation, ...o.generation },
     phases: o.phases ?? DEFAULT_CONFIG.phases,
     pacing: { beats: { ...DEFAULT_CONFIG.pacing.beats, ...o.pacing?.beats } },

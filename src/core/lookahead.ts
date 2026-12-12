@@ -10,6 +10,7 @@
  */
 import { directedDistance, norm360, type Direction } from './angles';
 import type { CoreConfig, PredictionConfig } from './config';
+import type { Slowdown } from './needle';
 import { widthAt, type TargetType } from './targets';
 
 export interface ShrinkingTarget {
@@ -95,6 +96,19 @@ export interface NeedleNow {
   angle: number;
   dir: Direction;
   t: number;
+  /** Set while the needle is crawling after a miss (see needle.ts). */
+  slow?: Slowdown | null;
+}
+
+/**
+ * Where constant-speed prediction can start. Normally that is here and now. A crawling
+ * needle is predicted from the end of its crawl instead: nothing can be pressed before
+ * then, and from there on it moves at full speed again.
+ */
+export function launch(needle: NeedleNow, speed: number): { angle: number; t: number } {
+  const slow = needle.slow;
+  if (!slow || needle.t >= slow.until) return needle;
+  return { angle: norm360(needle.angle + (needle.dir * speed * slow.travelMs) / 1000), t: slow.until };
 }
 
 /**
@@ -122,8 +136,9 @@ export interface ReachOptions {
 
 /** Arrival counted from the moment a press is possible again; the needle keeps moving meanwhile. */
 function arrivalFrom(target: ShrinkingTarget, needle: NeedleNow, dir: Direction, speed: number, o: ReachOptions): Arrival {
-  const ready = Math.max(needle.t, o.readyAt ?? needle.t);
-  const angle = norm360(needle.angle + (dir * speed * (ready - needle.t)) / 1000);
+  const from = launch(needle, speed);
+  const ready = Math.max(from.t, o.readyAt ?? from.t);
+  const angle = norm360(from.angle + (dir * speed * (ready - from.t)) / 1000);
   return arrival(target, angle, dir, speed, ready, o.deadline);
 }
 
@@ -273,7 +288,8 @@ export function outlook(targets: readonly PlayTarget[], needle: NeedleNow, core:
   for (const first of targets) {
     let frontier: Node[] = [];
     for (const boosted of speeds) {
-      const step = tryHit(first, needle.angle, needle.dir, boosted, needle.t, ready);
+      const from = launch(needle, boosted ? core.boostedSpeed : core.normalSpeed);
+      const step = tryHit(first, from.angle, needle.dir, boosted, from.t, ready);
       if (step) frontier.push({ steps: [step], dir: back, blue: first.type === 'blue' ? 1 : 0 });
     }
     if (!frontier.length) continue;
@@ -328,8 +344,9 @@ export function pairOrder(
 ): { ab: number | null; ba: number | null } {
   const v = core.normalSpeed;
   const back: Direction = needle.dir === 1 ? -1 : 1;
+  const from = launch(needle, v);
   const both = (first: PlayTarget, second: PlayTarget): number | null => {
-    const one = plannedHit(first, needle.angle, needle.dir, v, false, needle.t, needle.t, o.deadline, o.minWindowMs);
+    const one = plannedHit(first, from.angle, needle.dir, v, false, from.t, from.t, o.deadline, o.minWindowMs);
     if (!one) return null;
     const two = plannedHit(second, one.angle, back, v, false, one.time, one.time + o.minReactionMs, o.deadline, o.minWindowMs);
     return two ? two.time - needle.t : null;

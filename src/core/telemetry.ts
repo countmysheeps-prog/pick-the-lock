@@ -8,12 +8,13 @@
  * buildTelemetry() is a pure function of the game: the same round always yields the
  * same record. Nothing in it identifies a person.
  */
-import { norm360, type Direction } from './angles';
+import type { Direction } from './angles';
 import { GENERATOR_VERSION, phaseIndexAt, type BeatName, type GameConfig } from './config';
 import { measureDensity } from './density';
 import type { DecisionRecord } from './director';
-import type { GameCore, Summary } from './game';
-import { arrival, outlook, reach } from './lookahead';
+import type { Closeness, GameCore, Summary } from './game';
+import { arrival, outlook, reach, type NeedleNow } from './lookahead';
+import { needleAngle, slowdown, type NeedleState, type Slowdown } from './needle';
 import type { RecordedInput } from './replay';
 import { estimateSkill, type SkillInput, type SkillProfile } from './skill';
 import { widthAt, type Target } from './targets';
@@ -42,6 +43,9 @@ export interface InputRecord extends SkillInput {
   targetId: number | null; // the target hit, or the one a miss was clearly meant for
   plausibleTargetIds: number[]; // for a miss: every target it could have been meant for
   angularError: number | null;
+  /** For a hit: how many ms later or earlier the same press would have missed, and whether that made it a close call. */
+  edgeMarginMs: number | null;
+  closeness: Closeness | null;
   targetWidth: number | null;
   targetAgeMs: number | null;
   score: number;
@@ -170,34 +174,34 @@ export interface Telemetry {
 
 // ---------- Reconstruction ----------
 
-interface Segment {
-  t0: number;
-  angle0: number;
-  dir: Direction;
-  boosted: boolean;
-}
-
 /** The needle's path and the clock, rebuilt from the event log. */
 export class Timeline {
-  readonly segments: Segment[] = [{ t0: 0, angle0: 0, dir: 1, boosted: false }];
+  readonly segments: NeedleState[] = [{ t0: 0, angle0: 0, dir: 1, boosted: false, crawlStart: null }];
   readonly presses: number[] = [];
   readonly end: number;
   private readonly clock: { t: number; endsAt: number }[] = [];
   private readonly beats: { t: number; beat: BeatName }[] = [];
 
   constructor(private readonly game: GameCore) {
+    const { core } = game.config;
     let dir: Direction = 1;
     let boosted = false;
-    let endsAt = game.config.core.startTimeMs;
+    let crawlStart: number | null = null;
+    let endsAt = core.startTimeMs;
+    // A crawl carries into the next segment only while it is still running.
+    const crawlAt = (t: number) => (crawlStart !== null && t < crawlStart + core.missCrawlMs ? crawlStart : null);
     for (const e of game.log) {
       if (e.kind === 'hit') {
         dir = e.dir === 1 ? -1 : 1;
-        this.segments.push({ t0: e.t, angle0: e.angle, dir, boosted });
+        this.segments.push({ t0: e.t, angle0: e.angle, dir, boosted, crawlStart: crawlAt(e.t) });
         endsAt += e.timeAwardedMs;
         this.clock.push({ t: e.t, endsAt });
       } else if (e.kind === 'boost') {
         boosted = e.on;
-        this.segments.push({ t0: e.t, angle0: e.angle, dir, boosted });
+        this.segments.push({ t0: e.t, angle0: e.angle, dir, boosted, crawlStart: crawlAt(e.t) });
+      } else if (e.kind === 'miss' && core.missCrawlMs > 0) {
+        crawlStart = e.t;
+        this.segments.push({ t0: e.t, angle0: e.angle, dir, boosted, crawlStart });
       } else if (e.kind === 'beat') {
         this.beats.push({ t: e.t, beat: e.beat });
       }
@@ -206,7 +210,7 @@ export class Timeline {
     this.end = game.now;
   }
 
-  private speed(s: Segment): number {
+  private speed(s: NeedleState): number {
     return s.boosted ? this.game.config.core.boostedSpeed : this.game.config.core.normalSpeed;
   }
 
@@ -222,9 +226,20 @@ export class Timeline {
     return lo;
   }
 
-  needleAt(t: number): { angle: number; dir: Direction; t: number; boosted: boolean } {
+  needleAt(t: number): NeedleNow & { boosted: boolean } {
+    const { core } = this.game.config;
     const s = this.segments[this.indexAt(t)];
-    return { angle: norm360(s.angle0 + (s.dir * this.speed(s) * (t - s.t0)) / 1000), dir: s.dir, t, boosted: s.boosted };
+    return { angle: needleAngle(s, t, core), dir: s.dir, t, boosted: s.boosted, slow: slowdown(s, t, core) };
+  }
+
+  /**
+   * The crawl in progress at time t, if any. `before` asks about the instant just before
+   * any press at exactly t (a target spawned at t was placed before that press was handled).
+   */
+  slowAt(t: number, before = false): Slowdown | null {
+    let i = this.indexAt(t);
+    if (before) while (i > 0 && this.segments[i].t0 === t) i--;
+    return slowdown(this.segments[i], t, this.game.config.core);
   }
 
   /** When the round was due to end, as things stood at time t. */
@@ -258,13 +273,16 @@ export class Timeline {
   crossings(target: Target): { from: number; to: number }[] {
     const lifeEnd = target.endTime ?? this.end;
     const out: { from: number; to: number }[] = [];
+    const { core } = this.game.config;
     for (let i = this.indexAt(target.spawnTime); i < this.segments.length; i++) {
       const s = this.segments[i];
       const until = Math.min(this.segments[i + 1]?.t0 ?? this.end, lifeEnd);
       let t = Math.max(s.t0, target.spawnTime);
       if (t >= lifeEnd) break;
+      // Nothing can be pressed while the needle crawls, so a pass made then is not a skipped chance.
+      if (s.crawlStart !== null) t = Math.max(t, s.crawlStart + core.missCrawlMs);
       while (t < until) {
-        const angle = norm360(s.angle0 + (s.dir * this.speed(s) * (t - s.t0)) / 1000);
+        const angle = needleAngle(s, t, core);
         const a = arrival(target, angle, s.dir, this.speed(s), t, until);
         if (!a.reachable) break;
         const last = out[out.length - 1];
@@ -367,6 +385,8 @@ export function collect(game: GameCore, timeline: Timeline, sessionId: string): 
           targetId: e.target.id,
           plausibleTargetIds: [e.target.id],
           angularError: e.angularError,
+          edgeMarginMs: e.edgeMarginMs,
+          closeness: e.closeness,
           timingErrorMs: e.timingErrorMs,
           normalizedError: e.normalizedError,
           targetWidth: e.width,
@@ -389,6 +409,8 @@ export function collect(game: GameCore, timeline: Timeline, sessionId: string): 
           targetId: e.intendedTargetId,
           plausibleTargetIds: e.plausibleTargetIds,
           angularError: e.angularError,
+          edgeMarginMs: null,
+          closeness: null,
           timingErrorMs: meant && e.angularError !== null ? (e.angularError / speedOf(e.boosted)) * 1000 : null,
           normalizedError: e.normalizedError,
           targetWidth: width,
@@ -407,6 +429,8 @@ export function collect(game: GameCore, timeline: Timeline, sessionId: string): 
           targetId: null,
           plausibleTargetIds: [],
           angularError: null,
+          edgeMarginMs: null,
+          closeness: null,
           timingErrorMs: null,
           normalizedError: null,
           targetWidth: null,
@@ -462,7 +486,12 @@ export function buildTelemetry(game: GameCore, info: SessionInfo, inputs?: reado
   const patterns: Record<string, number> = {};
   const targets: TargetRecord[] = game.allTargets.map((x) => {
     patterns[x.pattern] = (patterns[x.pattern] ?? 0) + 1;
-    const at = reach(x, { angle: x.needleAngleAtSpawn, dir: x.needleDirAtSpawn, t: x.spawnTime }, core, { deadline: timeline.endsAt(x.spawnTime) });
+    const at = reach(
+      x,
+      { angle: x.needleAngleAtSpawn, dir: x.needleDirAtSpawn, t: x.spawnTime, slow: timeline.slowAt(x.spawnTime, true) },
+      core,
+      { deadline: timeline.endsAt(x.spawnTime) },
+    );
     const crossed = timeline.crossings(x).filter((c) => !timeline.presses.some((p) => p >= c.from - 1e-6 && p <= c.to + 1e-6));
     const hit = x.state === 'hit';
     return {

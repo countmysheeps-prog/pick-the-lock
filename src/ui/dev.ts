@@ -248,8 +248,10 @@ export class DevTools {
 
     const c = game.config;
     const core = c.core;
-    const angle = game.angleAt(t);
-    const needle = { angle, dir: game.direction, t };
+    const needle = game.needleAt(t);
+    const angle = needle.angle;
+    // Ground the needle covers in the next second if nothing is pressed (less while it crawls).
+    const aheadMs = needle.slow ? needle.slow.travelMs + Math.max(0, 1000 - (needle.slow.until - t)) : 1000;
     const look = outlook(game.targets, needle, core, { ...c.prediction, deadline: game.endsAt, readyAt: game.cooldownUntil });
     const density = game.densityAt(t);
     const rules = game.spawnRules;
@@ -269,7 +271,7 @@ export class DevTools {
 
     return {
       labels: reaches.map(({ x, r }) => ({ center: x.center, text: `#${x.id} ${((x.expireTime - t) / 1000).toFixed(1)}s`, color: FATE_COLOR[r.fate] })),
-      sweep: game.over ? null : { from: angle, degrees: Math.min(game.speed, 340) },
+      sweep: game.over ? null : { from: angle, degrees: Math.min((game.speed * aheadMs) / 1000, 340) },
       legs: (look.options[0]?.steps ?? []).map((s, i, all) => ({
         from: i === 0 ? angle : all[i - 1].angle,
         to: s.angle,
@@ -283,7 +285,7 @@ export class DevTools {
     const flags = [this.host.paused() ? 'PAUSED' : '', this.host.replaying() ? 'REPLAY' : '', game.over ? 'OVER' : ''].filter(Boolean).join(' ');
     return [
       `v${GAME_VERSION}  config ${game.config.version}  ${GENERATOR_VERSION}  seed ${game.seed}  ${flags}`,
-      `NEEDLE     ${game.angleAt(t).toFixed(1)}°  ${game.direction === 1 ? 'clockwise' : 'anticlockwise'}  ${game.speed}°/s ${game.boosted ? '(boost)' : '(normal)'}  cooldown ${game.cooldownRemainingAt(t).toFixed(0)} ms`,
+      `NEEDLE     ${game.angleAt(t).toFixed(1)}°  ${game.direction === 1 ? 'clockwise' : 'anticlockwise'}  ${game.speed}°/s ${game.boosted ? '(boost)' : '(normal)'}  cooldown ${game.cooldownRemainingAt(t).toFixed(0)} ms${game.crawlingAt(t) ? '  CRAWLING' : ''}`,
       `TIME       ${(game.remainingAt(t) / 1000).toFixed(2)} s left  played ${(t / 1000).toFixed(1)} s  recovery ${sum.timeRecoveryRatio.toFixed(2)}`,
     ];
   }
@@ -291,7 +293,7 @@ export class DevTools {
   private playfield(game: GameCore, t: number, d: ReturnType<GameCore['densityAt']>, rules: GameCore['spawnRules']): string[] {
     const defers: Record<string, number> = {};
     for (const e of game.log) if (e.kind === 'defer') defers[e.reason] = (defers[e.reason] ?? 0) + 1;
-    const band = rules.density ? `band ${rules.density[0]}–${rules.density[1]}` : 'no band';
+    const band = !game.config.density.enabled ? 'controller switched off' : rules.density ? `band ${rules.density[0]}–${rules.density[1]}` : 'no band';
     const covered = coveredDegrees(game.targets.map((x) => ({ center: x.center, half: game.widthOf(x, t) / 2 })));
     return [
       `PACING     stage ${rules.name} (${rules.stage + 1}/${game.config.phases.length})  beat ${rules.beat}, ${Math.max(0, (game.beatEndsAt - t) / 1000).toFixed(1)} s left`,
@@ -342,7 +344,7 @@ export class DevTools {
     const lastText = !last
       ? '—'
       : last.kind === 'hit'
-        ? `${last.timingErrorMs.toFixed(1)} ms (${last.grade})`
+        ? `${last.timingErrorMs.toFixed(1)} ms (${last.grade}${last.closeness === 'clean' ? '' : `, ${last.closeness === 'hair' ? 'by a hair' : 'close'}`}), ${last.edgeMarginMs.toFixed(1)} ms to spare`
         : last.kind === 'miss' && last.angularError !== null
           ? `miss by ${last.angularError.toFixed(1)}°${last.intendedTargetId === null ? ' (intent unclear)' : ''}`
           : 'miss';
@@ -354,6 +356,7 @@ export class DevTools {
     return [
       `PLAYER     accuracy ${pct(sum.hits + sum.misses ? sum.accuracy : null)} (normal ${pct(sum.normalHits + sum.normalMisses ? sum.normalAccuracy : null)}, boosted ${pct(sum.boostedHits + sum.boostedMisses ? sum.boostedAccuracy : null)})  last ${lastText}`,
       `           last 10: ${pct(recent.length ? recentHits.length / recent.length : null)} hit, ${num(recentHits.length ? recentErr : null)} ms off   inputs ${this.host.recording()?.inputs.length ?? 0}`,
+      `           close calls ${sum.closeCalls} (${sum.hairHits} by a hair)  narrowest ${sum.closestMarginMs === null ? '—' : `${sum.closestMarginMs.toFixed(1)} ms`}`,
       `SKILL      precision normal ${est(k?.normalPrecision, (v) => v.toFixed(2))}  boosted ${est(k?.boostedPrecision, (v) => v.toFixed(2))}`,
       `           timing spread ${est(k?.timingConsistency, (v) => `${v.toFixed(0)} ms`)}  bias ${est(k?.timingBias, (v) => `${v > 0 ? '+' : ''}${v.toFixed(0)} ms`)}`,
       `           after reversal ${est(k?.reversalAdaptability, pct)}  choices ${est(k?.prioritization, (v) => v.toFixed(2))}  dense dial ${est(k?.densityHandling, pct)}`,

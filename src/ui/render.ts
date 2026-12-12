@@ -3,6 +3,7 @@
  * All effect randomness comes from the cosmetic stream, and effect timing uses the
  * wall clock, so nothing here can influence gameplay.
  */
+import { signedDelta } from '../core/angles';
 import type { GameCore, GameEvent } from '../core/game';
 import type { Rng } from '../core/rng';
 
@@ -10,6 +11,8 @@ const COL = {
   yellow: '#ffc533',
   blue: '#45b8ff',
   red: '#ff4d5e',
+  close: '#ff9f5a', // a hit that nearly was not one: between the target colours and the miss red
+  spark: '#ffe08a',
   text: '#e9eef7',
   muted: '#8b97ab',
   track: '#161c28',
@@ -27,6 +30,7 @@ interface Particle {
   life: number;
   color: string;
   size: number;
+  dust?: boolean; // a soft puff: grows, drifts, ignores gravity
 }
 interface Popup {
   text: string;
@@ -35,7 +39,9 @@ interface Popup {
   born: number;
   color: string;
   size: number;
+  life?: number; // ms; default POPUP_MS
 }
+const POPUP_MS = 750;
 interface Ghost {
   center: number;
   width: number;
@@ -43,6 +49,17 @@ interface Ghost {
   born: number;
   expired: boolean;
 }
+
+/** A close call, held on screen for a moment: the target as it was, and where the needle stopped on it. */
+interface Mark {
+  center: number;
+  width: number;
+  angle: number;
+  color: string;
+  hair: boolean;
+  born: number;
+}
+const MARK_MS = 520;
 
 /** Developer-only drawing: what the lookahead predicts, laid over the dial. */
 export interface DebugOverlay {
@@ -77,10 +94,12 @@ export class Renderer {
   private particles: Particle[] = [];
   private popups: Popup[] = [];
   private ghosts: Ghost[] = [];
+  private marks: Mark[] = [];
   private spawnedAt = new Map<number, number>();
   private pulseAt = -1e9;
   private pulseColor = COL.yellow;
   private missAt = -1e9;
+  private hairAt = -1e9;
   private timeFlashAt = -1e9;
   private comboBumpAt = -1e9;
 
@@ -96,6 +115,7 @@ export class Renderer {
     this.particles = [];
     this.popups = [];
     this.ghosts = [];
+    this.marks = [];
     this.spawnedAt.clear();
   }
 
@@ -149,8 +169,15 @@ export class Renderer {
         this.ghosts.push({ center: e.target.center, width: e.width, color, born: now, expired: false });
         const [px, py] = this.point(e.target.center, this.R + this.thick + 26);
         const pts = e.points.toLocaleString('en-US');
-        const label = e.grade === 'good' ? `+${pts}` : `+${pts} ${e.grade.toUpperCase()}`;
-        this.popups.push({ text: label, x: px, y: py, born: now, color: e.grade === 'perfect' ? '#ffffff' : color, size: e.grade === 'perfect' ? 20 : 16 });
+        if (e.closeness === 'clean') {
+          const label = e.grade === 'good' ? `+${pts}` : `+${pts} ${e.grade.toUpperCase()}`;
+          this.popups.push({ text: label, x: px, y: py, born: now, color: e.grade === 'perfect' ? '#ffffff' : color, size: e.grade === 'perfect' ? 20 : 16 });
+        } else {
+          this.closeCall(e, color, now);
+          const hair = e.closeness === 'hair';
+          this.popups.push({ text: `+${pts}`, x: px, y: py, born: now, color, size: 16 });
+          this.popups.push({ text: hair ? 'BY A HAIR' : 'CLOSE', x: px, y: py - 20, born: now, color: hair ? '#ffffff' : COL.close, size: hair ? 21 : 15, life: hair ? 1100 : 850 });
+        }
         if (e.timeAwardedMs > 0) {
           this.popups.push({ text: `+${(e.timeAwardedMs / 1000).toFixed(1)}s`, x: this.cx, y: this.cy - this.R * 0.3, born: now, color: COL.blue, size: 20 });
           this.timeFlashAt = now;
@@ -165,7 +192,75 @@ export class Renderer {
         this.spawnedAt.delete(e.target.id);
       } else if (e.kind === 'miss') {
         this.missAt = now;
+        this.missBurst(e.angle, e.dir, now);
       }
+    }
+  }
+
+  /**
+   * A hit that only just landed: hold the target and the needle's position on screen for a
+   * moment so the margin can be seen, and throw sparks off the edge that was clipped.
+   */
+  private closeCall(e: Extract<GameEvent, { kind: 'hit' }>, color: string, now: number): void {
+    const hair = e.closeness === 'hair';
+    this.marks.push({ center: e.target.center, width: e.width, angle: e.angle, color, hair, born: now });
+    if (hair) this.hairAt = now;
+    // Sparks fly along the ring, away from the target, from where the needle stopped.
+    const side = signedDelta(e.target.center, e.angle) >= 0 ? 1 : -1;
+    const a = e.angle * RAD;
+    const [x, y] = this.point(e.angle, this.R);
+    const tx = Math.cos(a) * side;
+    const ty = Math.sin(a) * side;
+    const count = hair ? 18 : 9;
+    for (let i = 0; i < count; i++) {
+      const along = this.rng.range(140, hair ? 620 : 420);
+      const out = this.rng.range(-90, 150);
+      this.particles.push({
+        x,
+        y,
+        vx: tx * along + Math.sin(a) * out,
+        vy: ty * along - Math.cos(a) * out,
+        born: now,
+        life: this.rng.range(220, hair ? 560 : 420),
+        color: i % 3 === 0 ? '#ffffff' : COL.close,
+        size: this.rng.range(1.5, hair ? 3.6 : 3),
+      });
+    }
+  }
+
+  /** A miss: the pick scrapes the lock. Sparks and a puff of dust where the needle is. */
+  private missBurst(angle: number, dir: 1 | -1, now: number): void {
+    const a = angle * RAD;
+    const [x, y] = this.point(angle, this.R);
+    for (let i = 0; i < 14; i++) {
+      // Thrown forward, the way the needle was travelling, and outward.
+      const along = this.rng.range(-60, 320) * dir;
+      const out = this.rng.range(-120, 260);
+      this.particles.push({
+        x,
+        y,
+        vx: Math.cos(a) * along + Math.sin(a) * out,
+        vy: Math.sin(a) * along - Math.cos(a) * out,
+        born: now,
+        life: this.rng.range(200, 460),
+        color: i % 4 === 0 ? '#ffffff' : COL.spark,
+        size: this.rng.range(2, 3.8),
+      });
+    }
+    for (let i = 0; i < 6; i++) {
+      const drift = this.rng.range(0, Math.PI * 2);
+      const speed = this.rng.range(10, 60);
+      this.particles.push({
+        x: x + this.rng.range(-5, 5),
+        y: y + this.rng.range(-5, 5),
+        vx: Math.cos(drift) * speed,
+        vy: Math.sin(drift) * speed - 40,
+        born: now,
+        life: this.rng.range(380, 560),
+        color: 'rgba(150,160,176,0.45)',
+        size: this.rng.range(5, 10),
+        dust: true,
+      });
     }
   }
 
@@ -181,7 +276,7 @@ export class Renderer {
 
     // Backdrop glow
     const glow = ctx.createRadialGradient(this.cx, this.cy, this.R * 0.2, this.cx, this.cy, this.R * 2.2);
-    glow.addColorStop(0, missK > 0 ? `rgba(255,77,94,${0.1 * missK + 0.05})` : 'rgba(69,120,200,0.10)');
+    glow.addColorStop(0, missK > 0 ? `rgba(255,77,94,${0.2 * missK + 0.05})` : 'rgba(69,120,200,0.10)');
     glow.addColorStop(1, 'rgba(0,0,0,0)');
     ctx.fillStyle = glow;
     ctx.fillRect(0, 0, w, h);
@@ -211,6 +306,28 @@ export class Renderer {
     ctx.beginPath();
     ctx.arc(this.cx, this.cy, R, 0, Math.PI * 2);
     ctx.stroke();
+    // A miss flashes the whole dial red for a few frames.
+    const missFlash = Math.max(0, 1 - (now - this.missAt) / 150);
+    if (missFlash > 0) {
+      ctx.globalAlpha = 0.55 * missFlash;
+      ctx.strokeStyle = COL.red;
+      ctx.beginPath();
+      ctx.arc(this.cx, this.cy, R, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+    }
+    // By a hair: a second, slower ring.
+    const hairK = Math.max(0, 1 - (now - this.hairAt) / 420);
+    if (hairK > 0) {
+      ctx.globalAlpha = hairK * 0.7;
+      ctx.lineWidth = 1.5 + hairK * 1.5;
+      ctx.strokeStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(this.cx, this.cy, R + thick * 0.5 + 6 + (1 - hairK) * 34, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+      ctx.lineWidth = thick;
+    }
     if (pulse > 0) {
       ctx.globalAlpha = pulse * 0.5;
       ctx.lineWidth = 2;
@@ -251,6 +368,25 @@ export class Renderer {
         ctx.lineTo(n2x, n2y);
         ctx.stroke();
       }
+
+      // Close calls: the target as it was hit and the needle's place on it, held for a moment.
+      this.marks = this.marks.filter((m) => now - m.born < MARK_MS);
+      for (const m of this.marks) {
+        const k = (now - m.born) / MARK_MS;
+        const fade = 1 - k * k;
+        ctx.globalAlpha = fade * 0.55;
+        this.arc(m.center, m.width, R, thick, m.color, 0);
+        ctx.globalAlpha = fade;
+        const [m1x, m1y] = this.point(m.angle, R - thick * 0.5 - 3);
+        const [m2x, m2y] = this.point(m.angle, R + thick * 0.5 + 9);
+        ctx.strokeStyle = m.hair ? '#ffffff' : COL.close;
+        ctx.lineWidth = m.hair ? 3 : 2.5;
+        ctx.beginPath();
+        ctx.moveTo(m1x, m1y);
+        ctx.lineTo(m2x, m2y);
+        ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
 
       // Needle
       const angle = game.angleAt(f.t);
@@ -302,7 +438,7 @@ export class Renderer {
         ctx.font = `800 ${hubR * 0.9}px ${FONT}`;
         ctx.fillText(f.countdown, this.cx, this.cy + 2);
       } else {
-        ctx.fillStyle = flash > 0 ? COL.blue : remaining < 5000 ? COL.red : COL.text;
+        ctx.fillStyle = flash > 0 ? COL.blue : remaining < 5000 || missK > 0 ? COL.red : COL.text;
         ctx.font = `800 ${hubR * (0.62 + flash * 0.08)}px ${FONT}`;
         ctx.fillText((remaining / 1000).toFixed(1), this.cx, this.cy - hubR * 0.04);
         ctx.fillStyle = cooling ? COL.red : COL.muted;
@@ -323,19 +459,20 @@ export class Renderer {
       ctx.globalAlpha = 1 - k;
       ctx.fillStyle = p.color;
       ctx.beginPath();
-      ctx.arc(p.x + (p.vx * (1 - drag)) / 3, p.y + (p.vy * (1 - drag)) / 3 + 120 * age * age, p.size * (1 - k * 0.5), 0, Math.PI * 2);
+      if (p.dust) ctx.arc(p.x + (p.vx * (1 - drag)) / 3, p.y + (p.vy * (1 - drag)) / 3, p.size * (0.6 + k), 0, Math.PI * 2);
+      else ctx.arc(p.x + (p.vx * (1 - drag)) / 3, p.y + (p.vy * (1 - drag)) / 3 + 120 * age * age, p.size * (1 - k * 0.5), 0, Math.PI * 2);
       ctx.fill();
     }
     // Popups
-    this.popups = this.popups.filter((p) => now - p.born < 750);
+    this.popups = this.popups.filter((p) => now - p.born < (p.life ?? POPUP_MS));
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     for (const p of this.popups) {
-      const k = (now - p.born) / 750;
+      const k = (now - p.born) / (p.life ?? POPUP_MS);
       ctx.globalAlpha = 1 - k * k;
       ctx.fillStyle = p.color;
       ctx.font = `800 ${p.size}px ${FONT}`;
-      ctx.fillText(p.text, Math.max(50, Math.min(w - 50, p.x)), Math.max(16, p.y - k * 26));
+      ctx.fillText(p.text, Math.max(50, Math.min(w - 50, p.x)), Math.max(16, Math.min(h - 12, p.y - k * 26)));
     }
     ctx.globalAlpha = 1;
 

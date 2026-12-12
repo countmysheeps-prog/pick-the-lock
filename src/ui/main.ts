@@ -4,7 +4,7 @@
  */
 import type { CoreConfig, GameConfig } from '../core/config';
 import { GameCore, type GameEvent, type Summary } from '../core/game';
-import { DEFAULT_PRESET, presetById, presetConfig, presetCore, PRESETS, type PresetId } from '../core/presets';
+import { DEFAULT_PRESET, presetById, presetConfig, presetCore, PRESETS, REFERENCE, type PresetId } from '../core/presets';
 import { applyInput, type RecordedInput, type Recording } from '../core/replay';
 import { randomSeed, stream } from '../core/rng';
 import type { SessionInfo } from '../core/telemetry';
@@ -46,11 +46,17 @@ const store = {
   },
 };
 const SETTINGS_KEY = 'ptl.settings.v2';
+const DENSITY_KEY = 'ptl.density.v2';
 const PRESET_KEY = 'ptl.preset.v2';
 let presetId: PresetId = presetById(store.get<string>(PRESET_KEY)).id;
-// Personal bests are kept per rule set and per core settings.
-const bestKey = (c: GameConfig) =>
-  `ptl.best.v2:${presetId === DEFAULT_PRESET ? '' : `${presetId}:`}${JSON.stringify(c.core)}`;
+// Personal bests are kept per rule set and per settings. The crawl and the density switch
+// are added to the key only when they differ from the plain game, so earlier bests still count.
+const bestKey = (c: GameConfig) => {
+  const { missCrawlMs, missCrawlLostMs, ...core } = c.core;
+  const crawl = missCrawlMs > 0 ? `:crawl${missCrawlMs}/${missCrawlLostMs}` : '';
+  const density = c.density.enabled ? '' : ':density-off';
+  return `ptl.best.v2:${presetId === DEFAULT_PRESET ? '' : `${presetId}:`}${JSON.stringify(core)}${crawl}${density}`;
+};
 const num = (n: number) => n.toLocaleString('en-US');
 
 // ---------- Settings form ----------
@@ -75,8 +81,22 @@ const FIELDS: Field[] = [
 ];
 const form = $<HTMLFormElement>('settings-form');
 const errorEl = $('settings-error');
+/** The crawl lasts as long as the miss cooldown and costs this share of it, as measured in the reference footage. */
+const CRAWL_LOST_SHARE = REFERENCE.missLostMs / REFERENCE.missStallMs;
 
-function fillForm(core: CoreConfig): void {
+function addSwitch(id: string, text: string, checked: boolean, disabled = false): void {
+  const label = document.createElement('label');
+  label.textContent = text;
+  label.htmlFor = id;
+  const input = document.createElement('input');
+  input.type = 'checkbox';
+  input.id = id;
+  input.checked = checked;
+  input.disabled = disabled;
+  form.append(label, input);
+}
+
+function fillForm(core: CoreConfig, densityOn = store.get<boolean>(DENSITY_KEY) ?? true): void {
   form.innerHTML = '';
   for (const f of FIELDS) {
     const label = document.createElement('label');
@@ -90,18 +110,34 @@ function fillForm(core: CoreConfig): void {
     input.value = String(core[f.key] / f.scale);
     form.append(label, input);
   }
+  addSwitch('f-crawl', 'Needle crawls after a miss', core.missCrawlMs > 0);
+  // Only rule sets whose stages set a density band have a controller to switch.
+  const hasBands = presetConfig(presetId).phases.some((p) => p.density);
+  addSwitch('f-density', hasBands ? 'Density controller' : 'Density controller (not used by this rule set)', hasBands && densityOn, !hasBands);
 }
 function formCore(): Partial<CoreConfig> {
   const core: Partial<CoreConfig> = {};
   for (const f of FIELDS) core[f.key] = Number($<HTMLInputElement>(`f-${f.key}`).value) * f.scale;
+  const crawl = $<HTMLInputElement>('f-crawl').checked;
+  const cooldown = core.missCooldownMs ?? 0;
+  core.missCrawlMs = crawl ? cooldown : 0;
+  core.missCrawlLostMs = crawl ? Math.round(cooldown * CRAWL_LOST_SHARE) : 0;
   return core;
 }
+/** The density switch as shown; a rule set without bands leaves the stored choice alone. */
+function formDensity(): boolean {
+  const input = $<HTMLInputElement>('f-density');
+  return input.disabled ? (store.get<boolean>(DENSITY_KEY) ?? true) : input.checked;
+}
+function formConfig(): GameConfig {
+  return presetConfig(presetId, formCore(), { density: { enabled: formDensity() } });
+}
 function readConfig(): GameConfig | null {
-  const core = formCore();
   try {
-    const config = presetConfig(presetId, core);
+    const config = formConfig();
     errorEl.textContent = '';
-    store.set(SETTINGS_KEY, core);
+    store.set(SETTINGS_KEY, formCore());
+    store.set(DENSITY_KEY, formDensity());
     return config;
   } catch (err) {
     errorEl.textContent = (err as Error).message.replace('Invalid configuration: ', '').split('; ').join('. ') + '.';
@@ -113,7 +149,7 @@ fillForm({ ...presetCore(presetId), ...(store.get<Partial<CoreConfig>>(SETTINGS_
 form.addEventListener('submit', (e) => e.preventDefault());
 form.addEventListener('input', updateBestLine);
 $('reset').addEventListener('click', () => {
-  fillForm(presetCore(presetId));
+  fillForm(presetCore(presetId), true);
   errorEl.textContent = '';
   updateBestLine();
 });
@@ -121,7 +157,7 @@ $('reset').addEventListener('click', () => {
 function updateBestLine(): void {
   let text = '';
   try {
-    const best = store.get<number>(bestKey(presetConfig(presetId, formCore())));
+    const best = store.get<number>(bestKey(formConfig()));
     if (best !== null) text = `Personal best with these settings: ${num(best)}`;
   } catch {
     /* invalid settings: no best to show */
@@ -144,8 +180,9 @@ function choosePreset(id: PresetId): void {
   presetId = id;
   store.set(PRESET_KEY, id);
   const core = presetCore(id);
-  fillForm(core);
+  fillForm(core, true);
   store.set(SETTINGS_KEY, core);
+  store.set(DENSITY_KEY, true);
   errorEl.textContent = '';
   showPreset();
   updateBestLine();
@@ -243,6 +280,7 @@ function react(events: GameEvent[]): void {
   for (const e of events) {
     if (e.kind === 'hit') {
       sfx.hit(e.combo, e.grade === 'perfect', e.target.type === 'blue');
+      if (e.closeness !== 'clean') sfx.closeCall(e.closeness === 'hair');
       if (MILESTONES.has(e.combo)) sfx.milestone();
     } else if (e.kind === 'miss') {
       sfx.miss();
@@ -291,6 +329,8 @@ function showResults(s: Summary): void {
     ['Time gained', `+${(s.timeGainedMs / 1000).toFixed(1)}s`],
     ['Longest streak', String(s.longestStreak)],
     ['Perfect hits', game!.config.precision.enabled ? String(s.perfect) : '—'],
+    ['Close calls', !game!.config.closeCall.enabled ? '—' : s.hairHits ? `${s.closeCalls} (${s.hairHits} by a hair)` : String(s.closeCalls)],
+    ['Narrowest hit', s.closestMarginMs === null ? '—' : `${s.closestMarginMs < 10 ? s.closestMarginMs.toFixed(1) : Math.round(s.closestMarginMs)} ms to spare`],
     ['Normal-speed accuracy', pct(s.normalHits, s.normalMisses)],
     ['Boosted accuracy', pct(s.boostedHits, s.boostedMisses)],
     ['Avg timing error', s.hits ? `${Math.round(s.meanAbsTimingErrorMs)} ms` : '—'],
@@ -441,7 +481,7 @@ const dev = DEVTOOLS
         playRecording: (rec) => startRound(rec),
         menuConfig: () => {
           try {
-            return presetConfig(presetId, formCore());
+            return formConfig();
           } catch {
             return null;
           }

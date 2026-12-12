@@ -440,7 +440,7 @@ describe('determinism and replay', () => {
   });
 
   it('the same seed generates the same first decision', () => {
-    const ctx = { t: 0, needleAngle: 0, dir: 1 as const, remainingMs: 30000, targets: [], phaseIndex: 0, phase: cfg.phases[0], config: cfg };
+    const ctx = { t: 0, needleAngle: 0, dir: 1 as const, needleSlow: null, remainingMs: 30000, targets: [], phaseIndex: 0, phase: cfg.phases[0], config: cfg };
     expect(new IntelligentDirector(5).decide(ctx)).toEqual(new IntelligentDirector(5).decide(ctx));
   });
 });

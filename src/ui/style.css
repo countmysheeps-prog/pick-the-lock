@@ -203,6 +203,16 @@ summary {
   -webkit-user-select: text;
   user-select: text;
 }
+#settings-form input[type='checkbox'] {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  justify-self: end;
+  accent-color: var(--blue);
+}
+#settings-form input:disabled {
+  opacity: 0.4;
+}
 .eyebrow {
   margin: 0;
   color: var(--muted);

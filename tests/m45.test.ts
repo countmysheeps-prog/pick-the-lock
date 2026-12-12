@@ -145,7 +145,7 @@ describe('density', () => {
   });
 
   it('smooths over time and switches policy with hysteresis and a minimum dwell', () => {
-    const c = new DensityController({ smoothingMs: 1000, fillIntervalScale: 0.75, minDwellMs: 1000 });
+    const c = new DensityController({ enabled: true, smoothingMs: 1000, fillIntervalScale: 0.75, minDwellMs: 1000 });
     const band = [1, 2] as const;
     c.sample(0, 2);
     expect(c.smoothed).toBe(2);
@@ -236,7 +236,7 @@ describe('the director and the player', () => {
     game.advanceTo(3000);
     expect(director.calls.length).toBeGreaterThan(2);
     for (const ctx of director.calls) {
-      expect(Object.keys(ctx).sort()).toEqual(['config', 'dir', 'needleAngle', 'phase', 'phaseIndex', 'remainingMs', 't', 'targets']);
+      expect(Object.keys(ctx).sort()).toEqual(['config', 'dir', 'needleAngle', 'needleSlow', 'phase', 'phaseIndex', 'remainingMs', 't', 'targets']);
     }
   });
 
